@@ -1,0 +1,709 @@
+package storage
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"github.com/basekick-labs/arc/internal/metrics"
+	"github.com/rs/zerolog"
+)
+
+// LocalBackend implements the Backend interface for local filesystem storage
+type LocalBackend struct {
+	basePath string
+	logger   zerolog.Logger
+
+	// OPTIMIZATION: Directory cache to avoid redundant os.MkdirAll calls
+	// Under sustained load, hundreds of goroutines would call MkdirAll for same dirs
+	// causing filesystem lock contention. This cache eliminates that.
+	dirCache map[string]bool
+	dirMu    sync.RWMutex
+}
+
+// NewLocalBackend creates a new local filesystem storage backend
+func NewLocalBackend(basePath string, logger zerolog.Logger) (*LocalBackend, error) {
+	// Convert to absolute path to avoid issues with filepath.Rel during List operations
+	absPath, err := filepath.Abs(basePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve absolute path: %w", err)
+	}
+
+	// Ensure base path exists with owner-only permissions for security
+	// Files inside are created with 0600 via os.CreateTemp
+	if err := os.MkdirAll(absPath, 0700); err != nil {
+		return nil, fmt.Errorf("failed to create base path: %w", err)
+	}
+
+	return &LocalBackend{
+		basePath: absPath,
+		logger:   logger.With().Str("component", "local-storage").Logger(),
+		dirCache: make(map[string]bool),
+	}, nil
+}
+
+// ensureDir creates the directory if it doesn't exist, using a cache to avoid
+// redundant os.MkdirAll calls under sustained load.
+func (b *LocalBackend) ensureDir(dir string) error {
+	// Fast path: check if directory already exists in cache (RLock)
+	b.dirMu.RLock()
+	exists := b.dirCache[dir]
+	b.dirMu.RUnlock()
+
+	if exists {
+		return nil
+	}
+
+	// Slow path: create directory and update cache (Lock)
+	b.dirMu.Lock()
+	defer b.dirMu.Unlock()
+	// Double-check after acquiring write lock
+	if !b.dirCache[dir] {
+		// Use 0700 for owner-only access (security best practice)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return fmt.Errorf("failed to create directory: %w", err)
+		}
+		b.dirCache[dir] = true
+	}
+	return nil
+}
+
+// Write writes data to the specified path with atomic write (write to temp, then rename)
+func (b *LocalBackend) Write(ctx context.Context, path string, data []byte) error {
+	// Validate and sanitize the path to prevent path traversal
+	fullPath, err := b.validatePath(path)
+	if err != nil {
+		return fmt.Errorf("invalid path: %w", err)
+	}
+
+	dir := filepath.Dir(fullPath)
+	if err := b.ensureDir(dir); err != nil {
+		return err
+	}
+
+	// Write to temporary file with cryptographically random name (prevents TOCTOU attacks)
+	tmpFile, err := os.CreateTemp(dir, ".arc-*.tmp")
+	if err != nil {
+		// Directory might have been deleted externally — invalidate cache and retry
+		if os.IsNotExist(err) {
+			b.dirMu.Lock()
+			delete(b.dirCache, dir)
+			b.dirMu.Unlock()
+			if err := b.ensureDir(dir); err != nil {
+				return err
+			}
+			tmpFile, err = os.CreateTemp(dir, ".arc-*.tmp")
+			if err != nil {
+				return fmt.Errorf("failed to create temp file: %w", err)
+			}
+		} else {
+			return fmt.Errorf("failed to create temp file: %w", err)
+		}
+	}
+	tmpPath := tmpFile.Name()
+
+	// Write data and close the file
+	_, writeErr := tmpFile.Write(data)
+	closeErr := tmpFile.Close()
+	if writeErr != nil {
+		os.Remove(tmpPath) // Clean up temp file on error
+		return fmt.Errorf("failed to write temp file: %w", writeErr)
+	}
+	if closeErr != nil {
+		os.Remove(tmpPath) // Clean up temp file on error
+		return fmt.Errorf("failed to close temp file: %w", closeErr)
+	}
+
+	// Atomic rename
+	if err := os.Rename(tmpPath, fullPath); err != nil {
+		os.Remove(tmpPath) // Clean up temp file on error
+		metrics.Get().IncStorageErrors()
+		return fmt.Errorf("failed to rename temp file: %w", err)
+	}
+
+	// Record metrics
+	metrics.Get().IncStorageWrites()
+	metrics.Get().IncStorageWriteBytes(int64(len(data)))
+
+	b.logger.Debug().
+		Str("path", path).
+		Int("size", len(data)).
+		Msg("Wrote file")
+
+	return nil
+}
+
+// partPath returns the persistent in-progress path for a file being written by
+// WriteReader or AppendReader. Using a deterministic name (rather than a
+// random .tmp) means a partial write that survives a crash or transport error
+// is discoverable by StatFile and ReadToAt, enabling the puller to resume from
+// the last committed byte on the next attempt.
+func partPath(fullPath string) string {
+	return fullPath + ".part"
+}
+
+// WriteReader writes data from a reader to the specified path (for large files).
+//
+// Writes proceed to a deterministic "<path>.part" staging file so that a
+// partial transfer interrupted by a transport error leaves recoverable bytes
+// on disk. On success the staging file is atomically renamed to the final path.
+// On error the staging file is left in place so the puller can resume from it.
+func (b *LocalBackend) WriteReader(ctx context.Context, path string, reader io.Reader, size int64) error {
+	fullPath, err := b.validatePath(path)
+	if err != nil {
+		return fmt.Errorf("invalid path: %w", err)
+	}
+
+	dir := filepath.Dir(fullPath)
+	if err := b.ensureDir(dir); err != nil {
+		return err
+	}
+
+	stagingPath := partPath(fullPath)
+	stagingFile, err := os.OpenFile(stagingPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		if os.IsNotExist(err) {
+			b.dirMu.Lock()
+			delete(b.dirCache, dir)
+			b.dirMu.Unlock()
+			if err := b.ensureDir(dir); err != nil {
+				return err
+			}
+			stagingFile, err = os.OpenFile(stagingPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+			if err != nil {
+				return fmt.Errorf("failed to create staging file: %w", err)
+			}
+		} else {
+			return fmt.Errorf("failed to create staging file: %w", err)
+		}
+	}
+
+	written, copyErr := io.Copy(stagingFile, reader)
+	closeErr := stagingFile.Close()
+
+	if copyErr != nil {
+		// Leave staging file in place — puller can resume from it.
+		metrics.Get().IncStorageErrors()
+		return fmt.Errorf("failed to write data: %w", copyErr)
+	}
+	if closeErr != nil {
+		metrics.Get().IncStorageErrors()
+		return fmt.Errorf("failed to close staging file: %w", closeErr)
+	}
+
+	// Atomic promotion: rename staging → final.
+	if err := os.Rename(stagingPath, fullPath); err != nil {
+		metrics.Get().IncStorageErrors()
+		return fmt.Errorf("failed to promote staging file: %w", err)
+	}
+
+	metrics.Get().IncStorageWrites()
+	metrics.Get().IncStorageWriteBytes(written)
+
+	b.logger.Debug().
+		Str("path", path).
+		Int64("size", written).
+		Msg("Wrote file from reader")
+
+	return nil
+}
+
+// Read reads data from the specified path
+func (b *LocalBackend) Read(ctx context.Context, path string) ([]byte, error) {
+	// Validate and sanitize the path to prevent path traversal
+	fullPath, err := b.validatePath(path)
+	if err != nil {
+		return nil, fmt.Errorf("invalid path: %w", err)
+	}
+
+	data, err := os.ReadFile(fullPath)
+	// os.ReadFile returns the data read so far alongside an error — count
+	// bytes read even on mid-read failure, for parity with the cloud
+	// backends' partial-transfer accounting.
+	if len(data) > 0 {
+		metrics.Get().IncStorageReadBytes(int64(len(data)))
+	}
+	if err != nil {
+		if os.IsNotExist(err) {
+			metrics.Get().IncStorageErrors()
+			return nil, fmt.Errorf("file not found: %s", path)
+		}
+		metrics.Get().IncStorageErrors()
+		return nil, fmt.Errorf("failed to read file: %w", err)
+	}
+
+	// Record metrics
+	metrics.Get().IncStorageReads()
+
+	return data, nil
+}
+
+// ReadTo reads data from the specified path and writes it to the writer
+func (b *LocalBackend) ReadTo(ctx context.Context, path string, writer io.Writer) error {
+	// Validate and sanitize the path to prevent path traversal
+	fullPath, err := b.validatePath(path)
+	if err != nil {
+		return fmt.Errorf("invalid path: %w", err)
+	}
+
+	file, err := os.Open(fullPath)
+	if err != nil {
+		metrics.Get().IncStorageErrors()
+		if os.IsNotExist(err) {
+			return fmt.Errorf("file not found: %s", path)
+		}
+		return fmt.Errorf("failed to open file: %w", err)
+	}
+	defer file.Close()
+
+	bytesRead, err := io.Copy(writer, file)
+	// Count bytes delivered to the writer even when the copy fails mid-stream
+	// (parity with the S3/Azure backends, where partial transfers are real
+	// network egress).
+	if bytesRead > 0 {
+		metrics.Get().IncStorageReadBytes(bytesRead)
+	}
+	if err != nil {
+		// The writer may be a network connection (HTTP response stream): a
+		// client disconnect fails the copy with EPIPE/connection-reset, which
+		// is not a storage failure — recordStorageError filters those.
+		recordStorageError(ctx, err)
+		return fmt.Errorf("failed to copy file data: %w", err)
+	}
+
+	// Record metrics
+	metrics.Get().IncStorageReads()
+
+	return nil
+}
+
+// ReadToAt reads data from path starting at the given byte offset and writes
+// to writer. offset=0 starts at the beginning. Falls back to the ".part"
+// staging file if the final file does not exist (allows the puller to hash a
+// partial prefix before resuming a transfer).
+func (b *LocalBackend) ReadToAt(ctx context.Context, path string, writer io.Writer, offset int64) error {
+	fullPath, err := b.validatePath(path)
+	if err != nil {
+		return fmt.Errorf("invalid path: %w", err)
+	}
+	if offset < 0 {
+		return fmt.Errorf("negative offset: %d", offset)
+	}
+
+	// Prefer the final file; fall back to the staging file so tryResumeFromPartial
+	// can hash a prefix even before the transfer completes.
+	file, err := os.Open(fullPath)
+	if os.IsNotExist(err) {
+		file, err = os.Open(partPath(fullPath))
+	}
+	if err != nil {
+		metrics.Get().IncStorageErrors()
+		if os.IsNotExist(err) {
+			return fmt.Errorf("file not found: %s", path)
+		}
+		return fmt.Errorf("failed to open file: %w", err)
+	}
+	defer file.Close()
+
+	if offset > 0 {
+		if _, err := file.Seek(offset, io.SeekStart); err != nil {
+			return fmt.Errorf("seek to offset %d: %w", offset, err)
+		}
+	}
+
+	bytesRead, err := io.Copy(writer, file)
+	// Count bytes delivered to the writer even when the copy fails mid-stream
+	// (parity with the S3/Azure backends, where partial transfers are real
+	// network egress).
+	if bytesRead > 0 {
+		metrics.Get().IncStorageReadBytes(bytesRead)
+	}
+	if err != nil {
+		// The writer may be a network connection (HTTP response stream): a
+		// client disconnect fails the copy with EPIPE/connection-reset, which
+		// is not a storage failure — recordStorageError filters those.
+		recordStorageError(ctx, err)
+		return fmt.Errorf("failed to copy file data: %w", err)
+	}
+
+	metrics.Get().IncStorageReads()
+	return nil
+}
+
+// StatFile returns the byte size of the file at path, or -1 if neither the
+// final file nor its ".part" staging file exist.
+// Returns a non-nil error only for unexpected failures.
+//
+// Checking the staging file allows the puller's pre-pull check to distinguish
+// a fully-received file (size == entry.SizeBytes → skip) from a partial one
+// (size < entry.SizeBytes → resume).
+func (b *LocalBackend) StatFile(ctx context.Context, path string) (int64, error) {
+	fullPath, err := b.validatePath(path)
+	if err != nil {
+		return -1, fmt.Errorf("invalid path: %w", err)
+	}
+	info, err := os.Stat(fullPath)
+	if err == nil {
+		return info.Size(), nil
+	}
+	if !os.IsNotExist(err) {
+		return -1, fmt.Errorf("stat %s: %w", path, err)
+	}
+	// Final file absent — check the staging file.
+	info, err = os.Stat(partPath(fullPath))
+	if err == nil {
+		return info.Size(), nil
+	}
+	if os.IsNotExist(err) {
+		return -1, nil
+	}
+	return -1, fmt.Errorf("stat %s.part: %w", path, err)
+}
+
+// AppendReader appends bytes from reader to the ".part" staging file at path.
+// When all bytes have been appended (the transfer is complete), the caller
+// must call WriteReader (or the coordinator renames the file externally).
+//
+// This satisfies AppendingBackend, which the puller type-asserts before calling.
+func (b *LocalBackend) AppendReader(ctx context.Context, path string, reader io.Reader, appendSize int64) error {
+	fullPath, err := b.validatePath(path)
+	if err != nil {
+		return fmt.Errorf("invalid path: %w", err)
+	}
+
+	stagingPath := partPath(fullPath)
+	file, err := os.OpenFile(stagingPath, os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		metrics.Get().IncStorageErrors()
+		return fmt.Errorf("failed to open staging file for append: %w", err)
+	}
+	defer file.Close()
+
+	written, err := io.Copy(file, reader)
+	if err != nil {
+		metrics.Get().IncStorageErrors()
+		return fmt.Errorf("failed to append file data: %w", err)
+	}
+
+	// After appending, promote staging → final if we've received all expected bytes.
+	if written == appendSize {
+		if err := file.Close(); err != nil {
+			return fmt.Errorf("failed to close staging file: %w", err)
+		}
+		if err := os.Rename(stagingPath, fullPath); err != nil {
+			metrics.Get().IncStorageErrors()
+			return fmt.Errorf("failed to promote staging file after append: %w", err)
+		}
+	}
+
+	metrics.Get().IncStorageWrites()
+	metrics.Get().IncStorageWriteBytes(written)
+	return nil
+}
+
+// List lists all objects with the given prefix
+func (b *LocalBackend) List(ctx context.Context, prefix string) ([]string, error) {
+	// Validate and sanitize the prefix to prevent path traversal
+	searchPath, err := b.validatePath(prefix)
+	if err != nil {
+		return nil, fmt.Errorf("invalid prefix: %w", err)
+	}
+	var results []string
+
+	// Use filepath.Walk to recursively list files
+	err = filepath.Walk(searchPath, func(path string, info os.FileInfo, err error) error {
+		// Respect context cancellation (important for large directory trees)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		if err != nil {
+			// Skip directories that don't exist
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+
+		// Skip directories
+		if info.IsDir() {
+			return nil
+		}
+
+		// Skip hidden files (e.g., .DS_Store on macOS)
+		if strings.HasPrefix(info.Name(), ".") {
+			return nil
+		}
+
+		// Get relative path from base
+		relPath, err := filepath.Rel(b.basePath, path)
+		if err != nil {
+			return err
+		}
+
+		results = append(results, relPath)
+		return nil
+	})
+
+	if err != nil {
+		// If the directory doesn't exist, return empty list
+		if os.IsNotExist(err) {
+			return []string{}, nil
+		}
+		return nil, fmt.Errorf("failed to list files: %w", err)
+	}
+
+	return results, nil
+}
+
+// Delete deletes the object at the specified path
+func (b *LocalBackend) Delete(ctx context.Context, path string) error {
+	// Validate and sanitize the path to prevent path traversal
+	fullPath, err := b.validatePath(path)
+	if err != nil {
+		return fmt.Errorf("invalid path: %w", err)
+	}
+
+	if err := os.Remove(fullPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil // Already deleted, not an error
+		}
+		return fmt.Errorf("failed to delete file: %w", err)
+	}
+
+	b.logger.Debug().
+		Str("path", path).
+		Msg("Deleted file")
+
+	return nil
+}
+
+// Exists checks if an object exists at the specified path
+func (b *LocalBackend) Exists(ctx context.Context, path string) (bool, error) {
+	// Validate and sanitize the path to prevent path traversal
+	fullPath, err := b.validatePath(path)
+	if err != nil {
+		return false, fmt.Errorf("invalid path: %w", err)
+	}
+
+	_, err = os.Stat(fullPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to check file existence: %w", err)
+	}
+
+	return true, nil
+}
+
+// Close closes any resources held by the backend (no-op for local storage)
+func (b *LocalBackend) Close() error {
+	return nil
+}
+
+// GetFullPath returns the full filesystem path for a given storage path
+// Useful for debugging and direct file access
+func (b *LocalBackend) GetFullPath(path string) string {
+	// Validate and sanitize the path to prevent path traversal
+	fullPath, err := b.validatePath(path)
+	if err != nil {
+		// Return empty string for invalid paths
+		return ""
+	}
+	return fullPath
+}
+
+// GetBasePath returns the base path for the local storage
+func (b *LocalBackend) GetBasePath() string {
+	return b.basePath
+}
+
+// Type returns the storage type identifier
+func (b *LocalBackend) Type() string {
+	return "local"
+}
+
+// ConfigJSON returns the configuration as JSON for subprocess recreation
+func (b *LocalBackend) ConfigJSON() string {
+	config := map[string]string{"base_path": b.basePath}
+	data, _ := json.Marshal(config)
+	return string(data)
+}
+
+// ListDirectories lists immediate subdirectories at a prefix.
+// Implements the DirectoryLister interface.
+func (b *LocalBackend) ListDirectories(ctx context.Context, prefix string) ([]string, error) {
+	// Validate and sanitize the prefix to prevent path traversal
+	searchPath, err := b.validatePath(prefix)
+	if err != nil {
+		return nil, fmt.Errorf("invalid prefix: %w", err)
+	}
+
+	entries, err := os.ReadDir(searchPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []string{}, nil
+		}
+		return nil, fmt.Errorf("failed to read directory: %w", err)
+	}
+
+	var dirs []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			// Skip hidden directories
+			if strings.HasPrefix(entry.Name(), ".") {
+				continue
+			}
+			dirs = append(dirs, entry.Name())
+		}
+	}
+
+	return dirs, nil
+}
+
+// DeleteBatch deletes multiple objects at the specified paths.
+// Implements the BatchDeleter interface.
+func (b *LocalBackend) DeleteBatch(ctx context.Context, paths []string) error {
+	var errs []error
+	for _, path := range paths {
+		if err := b.Delete(ctx, path); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", path, err))
+			b.logger.Error().Err(err).Str("path", path).Msg("Failed to delete file in batch")
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// RemoveDirectory removes an empty directory.
+// Implements the DirectoryRemover interface.
+func (b *LocalBackend) RemoveDirectory(ctx context.Context, path string) error {
+	fullPath, err := b.validatePath(path)
+	if err != nil {
+		return fmt.Errorf("invalid path: %w", err)
+	}
+
+	// os.Remove only removes empty directories
+	if err := os.Remove(fullPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil // Already removed, not an error
+		}
+		return fmt.Errorf("failed to remove directory: %w", err)
+	}
+
+	// Invalidate from directory cache
+	b.dirMu.Lock()
+	delete(b.dirCache, fullPath)
+	b.dirMu.Unlock()
+
+	b.logger.Debug().
+		Str("path", path).
+		Msg("Removed directory")
+
+	return nil
+}
+
+// ListObjects lists objects with their metadata at a prefix.
+// Implements the ObjectLister interface.
+func (b *LocalBackend) ListObjects(ctx context.Context, prefix string) ([]ObjectInfo, error) {
+	// Validate and sanitize the prefix to prevent path traversal
+	searchPath, err := b.validatePath(prefix)
+	if err != nil {
+		return nil, fmt.Errorf("invalid prefix: %w", err)
+	}
+
+	var results []ObjectInfo
+
+	err = filepath.Walk(searchPath, func(path string, info os.FileInfo, err error) error {
+		// Respect context cancellation (important for large directory trees)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+
+		// Skip directories
+		if info.IsDir() {
+			return nil
+		}
+
+		// Skip hidden files
+		if strings.HasPrefix(info.Name(), ".") {
+			return nil
+		}
+
+		// Get relative path from base
+		relPath, err := filepath.Rel(b.basePath, path)
+		if err != nil {
+			return err
+		}
+
+		results = append(results, ObjectInfo{
+			Path:         relPath,
+			Size:         info.Size(),
+			LastModified: info.ModTime(),
+		})
+		return nil
+	})
+
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []ObjectInfo{}, nil
+		}
+		return nil, fmt.Errorf("failed to list objects: %w", err)
+	}
+
+	return results, nil
+}
+
+// sanitizePath removes any potentially dangerous path components
+func sanitizePath(path string) string {
+	// Remove leading slashes
+	path = strings.TrimPrefix(path, "/")
+
+	// Replace .. with _ to prevent directory traversal
+	path = strings.ReplaceAll(path, "..", "_")
+
+	// Remove any null bytes (can bypass some checks)
+	path = strings.ReplaceAll(path, "\x00", "")
+
+	return path
+}
+
+// validatePath ensures the resolved path stays within the base path (prevents path traversal)
+func (b *LocalBackend) validatePath(path string) (string, error) {
+	// First sanitize the path
+	sanitized := sanitizePath(path)
+
+	// Join with base path and get the absolute path
+	fullPath := filepath.Join(b.basePath, sanitized)
+	absPath, err := filepath.Abs(fullPath)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve path: %w", err)
+	}
+
+	// Ensure the resolved path is within the base path
+	// basePath is already absolute (set in NewLocalBackend via filepath.Abs)
+	relPath, err := filepath.Rel(b.basePath, absPath)
+	if err != nil {
+		return "", fmt.Errorf("path traversal detected")
+	}
+
+	// If the relative path starts with "..", it's outside the base path
+	if strings.HasPrefix(relPath, "..") {
+		return "", fmt.Errorf("path traversal detected: path escapes base directory")
+	}
+
+	return absPath, nil
+}

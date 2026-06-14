@@ -1,0 +1,1077 @@
+package metrics
+
+import (
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/rs/zerolog"
+)
+
+// Metrics holds all Arc metrics for Prometheus export
+type Metrics struct {
+	startTime time.Time
+
+	// HTTP request metrics
+	httpRequestsTotal   atomic.Int64
+	httpRequestsSuccess atomic.Int64
+	httpRequestsError   atomic.Int64
+
+	// HTTP latency histogram buckets (microseconds)
+	// Buckets: 1ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, +Inf
+	httpLatencyBuckets [10]atomic.Int64
+	httpLatencySum     atomic.Int64
+	httpLatencyCount   atomic.Int64
+
+	// Ingestion metrics
+	ingestRecordsTotal atomic.Int64
+	ingestBytesTotal   atomic.Int64
+	ingestBatchesTotal atomic.Int64
+	ingestErrorsTotal  atomic.Int64
+
+	// MessagePack specific
+	msgpackRequestsTotal atomic.Int64
+	msgpackRecordsTotal  atomic.Int64
+	msgpackBytesTotal    atomic.Int64
+
+	// Line Protocol specific
+	lineprotocolRequestsTotal atomic.Int64
+	lineprotocolRecordsTotal  atomic.Int64
+	lineprotocolBytesTotal    atomic.Int64
+
+	// Query metrics
+	queryRequestsTotal atomic.Int64
+	querySuccessTotal  atomic.Int64
+	queryErrorsTotal   atomic.Int64
+	queryTimeoutsTotal atomic.Int64
+	queryRowsTotal     atomic.Int64
+	querySlowTotal     atomic.Int64
+	queryLatencySum    atomic.Int64 // microseconds
+	queryLatencyCount  atomic.Int64
+
+	// Client-disconnect mid-stream counters, broken out by streaming
+	// handler so operators can disambiguate "Grafana panels giving up"
+	// (arrow_json — the duckdb_arrow code path /api/v1/query takes) from
+	// "scripts piping into curl that get killed" (sql_json) from
+	// "downstream Arrow consumers like grafana-arrow-datasource that
+	// disconnect on tab close" (arrow_ipc). Incremented at every site
+	// that today only logs a Warn with rows_sent (see #426).
+	queryDisconnectsArrowIPC  atomic.Int64
+	queryDisconnectsArrowJSON atomic.Int64
+	queryDisconnectsSQLJSON   atomic.Int64
+
+	// Arrow buffer metrics
+	bufferRecordsBuffered atomic.Int64
+	bufferRecordsWritten  atomic.Int64
+	bufferFlushesTotal    atomic.Int64
+	bufferErrorsTotal     atomic.Int64
+	bufferFlushFailures   atomic.Int64
+	bufferQueueDepth      atomic.Int64
+
+	// Storage metrics
+	storageWritesTotal     atomic.Int64
+	storageWriteBytesTotal atomic.Int64
+	storageReadsTotal      atomic.Int64
+	storageReadBytesTotal  atomic.Int64
+	storageErrorsTotal     atomic.Int64
+
+	// Compaction metrics
+	compactionJobsTotal          atomic.Int64
+	compactionJobsSuccess        atomic.Int64
+	compactionJobsFailed         atomic.Int64
+	compactionFilesCompacted     atomic.Int64
+	compactionBytesRead          atomic.Int64
+	compactionBytesWritten       atomic.Int64
+	compactionManifestsRecovered atomic.Int64
+
+	// Auth metrics
+	authRequestsTotal atomic.Int64
+	authCacheHits     atomic.Int64
+	authCacheMisses   atomic.Int64
+	authFailuresTotal atomic.Int64
+
+	// DuckDB connection pool
+	dbConnectionsOpen  atomic.Int64
+	dbConnectionsInUse atomic.Int64
+	dbConnectionsIdle  atomic.Int64
+	dbQueriesTotal     atomic.Int64
+	dbQueryErrorsTotal atomic.Int64
+
+	// MQTT metrics
+	mqttMessagesReceived atomic.Int64
+	mqttMessagesFailed   atomic.Int64
+	mqttBytesReceived    atomic.Int64
+	mqttDecodeSuccess    atomic.Int64
+	mqttDecodeErrors     atomic.Int64
+	mqttConnected        atomic.Int64 // 1 = connected, 0 = disconnected
+	mqttReconnects       atomic.Int64
+
+	// Audit metrics
+	auditEventsTotal atomic.Int64
+	auditWriteErrors atomic.Int64
+
+	// WAL metrics
+	walRecordsPreserved atomic.Int64 // Records preserved in WAL for recovery (flush failures)
+	walRecoveryTotal    atomic.Int64 // Successful WAL recovery operations
+	walRecoveryRecords  atomic.Int64 // Total records recovered from WAL
+	walDroppedEntries   atomic.Int64 // Entries dropped due to full WAL buffer
+	walFailedWrites     atomic.Int64 // Write failures to WAL file
+
+	// Decompression pool metrics
+	decompBufferDiscards atomic.Int64 // Oversized buffers not returned to pool
+
+	// Governance metrics
+	governanceRateLimited    atomic.Int64 // Queries rejected by rate limiting
+	governanceQuotaExhausted atomic.Int64 // Queries rejected by quota exhaustion
+	governancePoliciesActive atomic.Int64 // Number of active governance policies
+
+	// Query Management metrics
+	queryMgmtActiveQueries  atomic.Int64 // Currently running tracked queries (gauge)
+	queryMgmtCancelledTotal atomic.Int64 // Total queries cancelled via API
+	queryMgmtHistorySize    atomic.Int64 // Completed queries in history buffer (gauge)
+
+	// Replication metrics
+	replicationEntriesDroppedTotal atomic.Int64 // Total replication entries dropped due to full buffer
+	replicationSequenceGapsTotal   atomic.Int64 // Total number of missing replication entries detected via sequence gaps
+
+	// Cluster FSM security metrics (Enterprise only — only mutated when
+	// the Raft FSM is constructed, which is gated by cluster.enabled +
+	// Enterprise license. See internal/cluster/raft/fsm.go and
+	// GHSA-f85q-mvg8-qf37). A non-zero growth rate is the load-bearing
+	// operator signal that somebody (a peer, a stored snapshot, or a
+	// pre-validation Raft log entry) proposed a path the FSM refused.
+	// Alert on this.
+	clusterManifestRejectedPathsTotal atomic.Int64
+
+	// Cluster auth metrics (Enterprise only — mutated on every FSM apply
+	// of a token command). clusterAuthApplyTotal increments per applied
+	// command type so operators can see "create vs update vs revoke"
+	// distribution; clusterAuthRejectedTotal counts applier-side
+	// validation refusals. Phase A: Cluster Auth Convergence.
+	clusterAuthApplyCreateTotal atomic.Int64
+	clusterAuthApplyUpdateTotal atomic.Int64
+	clusterAuthApplyRevokeTotal atomic.Int64
+	clusterAuthApplyDeleteTotal atomic.Int64
+	clusterAuthApplyRotateTotal atomic.Int64
+	clusterAuthRejectedTotal    atomic.Int64
+
+	// Cluster RBAC metrics (Enterprise only — mutated on every FSM apply
+	// of an RBAC command). Same shape as the auth metrics above: one
+	// counter per applied command type so operators can see the
+	// create vs update vs delete distribution; clusterRBACRejectedTotal
+	// counts applier-side validation refusals across all 13 RBAC command
+	// types. Phase A.1: Cluster Auth Convergence (RBAC).
+	clusterRBACApplyCreateOrganizationTotal          atomic.Int64
+	clusterRBACApplyUpdateOrganizationTotal          atomic.Int64
+	clusterRBACApplyDeleteOrganizationTotal          atomic.Int64
+	clusterRBACApplyCreateTeamTotal                  atomic.Int64
+	clusterRBACApplyUpdateTeamTotal                  atomic.Int64
+	clusterRBACApplyDeleteTeamTotal                  atomic.Int64
+	clusterRBACApplyCreateRoleTotal                  atomic.Int64
+	clusterRBACApplyUpdateRoleTotal                  atomic.Int64
+	clusterRBACApplyDeleteRoleTotal                  atomic.Int64
+	clusterRBACApplyCreateMeasurementPermissionTotal atomic.Int64
+	clusterRBACApplyDeleteMeasurementPermissionTotal atomic.Int64
+	clusterRBACApplyAddTokenToTeamTotal              atomic.Int64
+	clusterRBACApplyRemoveTokenFromTeamTotal         atomic.Int64
+	clusterRBACRejectedTotal                         atomic.Int64
+	// Phase A.2 Item 2: counts DeleteOrganization / DeleteTeam calls
+	// that the cluster-mode proposer refused because the local
+	// descendant count exceeded cluster.rbac.max_cascade_descendants.
+	// Non-zero growth means operators are issuing cascades large enough
+	// that the FSM apply would risk a leadership-loss-mid-apply; alert
+	// + ask the operator if they need a higher cap or a chunked-delete
+	// workflow.
+	clusterRBACCascadeRejectedTotal atomic.Int64
+
+	logger zerolog.Logger
+}
+
+var (
+	instance *Metrics
+	once     sync.Once
+)
+
+// Get returns the singleton metrics instance
+func Get() *Metrics {
+	once.Do(func() {
+		instance = &Metrics{
+			startTime: time.Now(),
+		}
+	})
+	return instance
+}
+
+// Init initializes the metrics with a logger
+func Init(logger zerolog.Logger) *Metrics {
+	m := Get()
+	m.logger = logger.With().Str("component", "metrics").Logger()
+	m.logger.Info().Msg("Metrics collector initialized")
+	return m
+}
+
+// HTTP Metrics
+func (m *Metrics) IncHTTPRequests() { m.httpRequestsTotal.Add(1) }
+func (m *Metrics) IncHTTPSuccess()  { m.httpRequestsSuccess.Add(1) }
+func (m *Metrics) IncHTTPError()    { m.httpRequestsError.Add(1) }
+
+// RecordHTTPLatency records HTTP request latency in microseconds
+func (m *Metrics) RecordHTTPLatency(durationMicros int64) {
+	m.httpLatencySum.Add(durationMicros)
+	m.httpLatencyCount.Add(1)
+
+	// Update histogram bucket
+	bucketIdx := m.getLatencyBucket(durationMicros)
+	m.httpLatencyBuckets[bucketIdx].Add(1)
+}
+
+func (m *Metrics) getLatencyBucket(micros int64) int {
+	// Buckets: 1ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, +Inf
+	switch {
+	case micros <= 1000:
+		return 0
+	case micros <= 5000:
+		return 1
+	case micros <= 10000:
+		return 2
+	case micros <= 25000:
+		return 3
+	case micros <= 50000:
+		return 4
+	case micros <= 100000:
+		return 5
+	case micros <= 250000:
+		return 6
+	case micros <= 500000:
+		return 7
+	case micros <= 1000000:
+		return 8
+	default:
+		return 9
+	}
+}
+
+// Ingestion Metrics
+func (m *Metrics) IncIngestRecords(count int64) { m.ingestRecordsTotal.Add(count) }
+func (m *Metrics) IncIngestBytes(bytes int64)   { m.ingestBytesTotal.Add(bytes) }
+func (m *Metrics) IncIngestBatches()            { m.ingestBatchesTotal.Add(1) }
+func (m *Metrics) IncIngestErrors()             { m.ingestErrorsTotal.Add(1) }
+
+// MessagePack Metrics
+func (m *Metrics) IncMsgPackRequests()           { m.msgpackRequestsTotal.Add(1) }
+func (m *Metrics) IncMsgPackRecords(count int64) { m.msgpackRecordsTotal.Add(count) }
+func (m *Metrics) IncMsgPackBytes(bytes int64)   { m.msgpackBytesTotal.Add(bytes) }
+
+// Line Protocol Metrics
+func (m *Metrics) IncLineProtocolRequests()           { m.lineprotocolRequestsTotal.Add(1) }
+func (m *Metrics) IncLineProtocolRecords(count int64) { m.lineprotocolRecordsTotal.Add(count) }
+func (m *Metrics) IncLineProtocolBytes(bytes int64)   { m.lineprotocolBytesTotal.Add(bytes) }
+
+// Query Metrics
+func (m *Metrics) IncQueryRequests()        { m.queryRequestsTotal.Add(1) }
+func (m *Metrics) IncQuerySuccess()         { m.querySuccessTotal.Add(1) }
+func (m *Metrics) IncQueryErrors()          { m.queryErrorsTotal.Add(1) }
+func (m *Metrics) IncQueryTimeouts()        { m.queryTimeoutsTotal.Add(1) }
+func (m *Metrics) IncSlowQueries()          { m.querySlowTotal.Add(1) }
+func (m *Metrics) IncQueryRows(count int64) { m.queryRowsTotal.Add(count) }
+
+// RecordQueryLatency records query latency in microseconds
+func (m *Metrics) RecordQueryLatency(durationMicros int64) {
+	m.queryLatencySum.Add(durationMicros)
+	m.queryLatencyCount.Add(1)
+}
+
+// Label values for the arc_query_client_disconnects_total Prometheus
+// counter. Exported so callers in internal/api can reference them via
+// these constants instead of repeating the string literal at every
+// call site — typos become compile-time errors and the label set
+// stays single-source-of-truth here.
+const (
+	DisconnectPathArrowIPC  = "arrow_ipc"
+	DisconnectPathArrowJSON = "arrow_json"
+	DisconnectPathSQLJSON   = "sql_json"
+)
+
+// IncQueryClientDisconnect increments the per-handler client-disconnect
+// counter. `path` MUST be one of the DisconnectPath* constants above;
+// any other value is silently dropped so a typo at the call site can't
+// emit a malformed labelled time series.
+func (m *Metrics) IncQueryClientDisconnect(path string) {
+	switch path {
+	case DisconnectPathArrowIPC:
+		m.queryDisconnectsArrowIPC.Add(1)
+	case DisconnectPathArrowJSON:
+		m.queryDisconnectsArrowJSON.Add(1)
+	case DisconnectPathSQLJSON:
+		m.queryDisconnectsSQLJSON.Add(1)
+	}
+}
+
+// Buffer Metrics
+func (m *Metrics) SetBufferRecordsBuffered(count int64) { m.bufferRecordsBuffered.Store(count) }
+func (m *Metrics) SetBufferRecordsWritten(count int64)  { m.bufferRecordsWritten.Store(count) }
+func (m *Metrics) SetBufferFlushes(count int64)         { m.bufferFlushesTotal.Store(count) }
+func (m *Metrics) SetBufferErrors(count int64)          { m.bufferErrorsTotal.Store(count) }
+func (m *Metrics) IncBufferFlushFailures()              { m.bufferFlushFailures.Add(1) }
+func (m *Metrics) SetBufferQueueDepth(depth int64)      { m.bufferQueueDepth.Store(depth) }
+
+// Storage Metrics
+func (m *Metrics) IncStorageWrites()                { m.storageWritesTotal.Add(1) }
+func (m *Metrics) IncStorageWriteBytes(bytes int64) { m.storageWriteBytesTotal.Add(bytes) }
+func (m *Metrics) IncStorageReads()                 { m.storageReadsTotal.Add(1) }
+func (m *Metrics) IncStorageReadBytes(bytes int64)  { m.storageReadBytesTotal.Add(bytes) }
+func (m *Metrics) IncStorageErrors()                { m.storageErrorsTotal.Add(1) }
+
+// Compaction Metrics
+func (m *Metrics) IncCompactionJobs()                      { m.compactionJobsTotal.Add(1) }
+func (m *Metrics) IncCompactionSuccess()                   { m.compactionJobsSuccess.Add(1) }
+func (m *Metrics) IncCompactionFailed()                    { m.compactionJobsFailed.Add(1) }
+func (m *Metrics) IncCompactionFilesCompacted(count int64) { m.compactionFilesCompacted.Add(count) }
+func (m *Metrics) IncCompactionBytesRead(bytes int64)      { m.compactionBytesRead.Add(bytes) }
+func (m *Metrics) IncCompactionBytesWritten(bytes int64)   { m.compactionBytesWritten.Add(bytes) }
+func (m *Metrics) IncCompactionManifestsRecovered(count int64) {
+	m.compactionManifestsRecovered.Add(count)
+}
+
+// Auth Metrics
+func (m *Metrics) IncAuthRequests()  { m.authRequestsTotal.Add(1) }
+func (m *Metrics) IncAuthCacheHit()  { m.authCacheHits.Add(1) }
+func (m *Metrics) IncAuthCacheMiss() { m.authCacheMisses.Add(1) }
+func (m *Metrics) IncAuthFailures()  { m.authFailuresTotal.Add(1) }
+
+// Database Metrics
+func (m *Metrics) SetDBConnectionsOpen(count int64)  { m.dbConnectionsOpen.Store(count) }
+func (m *Metrics) SetDBConnectionsInUse(count int64) { m.dbConnectionsInUse.Store(count) }
+func (m *Metrics) SetDBConnectionsIdle(count int64)  { m.dbConnectionsIdle.Store(count) }
+func (m *Metrics) IncDBQueries()                     { m.dbQueriesTotal.Add(1) }
+func (m *Metrics) IncDBQueryErrors()                 { m.dbQueryErrorsTotal.Add(1) }
+
+// Audit Metrics
+func (m *Metrics) IncAuditEvents()      { m.auditEventsTotal.Add(1) }
+func (m *Metrics) IncAuditWriteErrors() { m.auditWriteErrors.Add(1) }
+
+// MQTT Metrics
+func (m *Metrics) IncMQTTMessagesReceived()         { m.mqttMessagesReceived.Add(1) }
+func (m *Metrics) IncMQTTMessagesFailed()           { m.mqttMessagesFailed.Add(1) }
+func (m *Metrics) IncMQTTBytesReceived(bytes int64) { m.mqttBytesReceived.Add(bytes) }
+func (m *Metrics) IncMQTTDecodeSuccess()            { m.mqttDecodeSuccess.Add(1) }
+func (m *Metrics) IncMQTTDecodeErrors()             { m.mqttDecodeErrors.Add(1) }
+func (m *Metrics) SetMQTTConnected(connected bool) {
+	if connected {
+		m.mqttConnected.Store(1)
+	} else {
+		m.mqttConnected.Store(0)
+	}
+}
+func (m *Metrics) IncMQTTReconnects() { m.mqttReconnects.Add(1) }
+
+// WAL Metrics
+func (m *Metrics) IncWALRecordsPreserved(count int64) { m.walRecordsPreserved.Add(count) }
+func (m *Metrics) IncWALRecoveryTotal()               { m.walRecoveryTotal.Add(1) }
+func (m *Metrics) IncWALRecoveryRecords(count int64)  { m.walRecoveryRecords.Add(count) }
+func (m *Metrics) IncWALDroppedEntries()              { m.walDroppedEntries.Add(1) }
+func (m *Metrics) IncWALFailedWrites()                { m.walFailedWrites.Add(1) }
+
+// Decompression Pool Metrics
+func (m *Metrics) IncDecompBufferDiscards() { m.decompBufferDiscards.Add(1) }
+
+// Governance Metrics
+func (m *Metrics) IncGovernanceRateLimited()           { m.governanceRateLimited.Add(1) }
+func (m *Metrics) IncGovernanceQuotaExhausted()        { m.governanceQuotaExhausted.Add(1) }
+func (m *Metrics) SetGovernancePoliciesActive(n int64) { m.governancePoliciesActive.Store(n) }
+
+// Query Management Metrics
+func (m *Metrics) SetQueryMgmtActiveQueries(n int64) { m.queryMgmtActiveQueries.Store(n) }
+func (m *Metrics) IncQueryMgmtCancelled()            { m.queryMgmtCancelledTotal.Add(1) }
+func (m *Metrics) SetQueryMgmtHistorySize(n int64)   { m.queryMgmtHistorySize.Store(n) }
+
+// Replication Metrics
+func (m *Metrics) IncReplicationEntriesDropped()      { m.replicationEntriesDroppedTotal.Add(1) }
+func (m *Metrics) IncReplicationSequenceGaps(n int64) { m.replicationSequenceGapsTotal.Add(n) }
+
+// IncClusterManifestRejectedPaths increments the cluster FSM
+// path-rejection counter. Called from internal/cluster/raft/fsm.go
+// when ValidateManifestPath refuses a Register/Update/Restore path.
+// See GHSA-f85q-mvg8-qf37 for the security context.
+func (m *Metrics) IncClusterManifestRejectedPaths() { m.clusterManifestRejectedPathsTotal.Add(1) }
+
+// Cluster Auth metrics — incremented from the FSM apply path on every
+// Token command. apply_* counts successful applies per type;
+// IncClusterAuthRejected counts applier-side validation refusals.
+// Phase A: Cluster Auth Convergence.
+func (m *Metrics) IncClusterAuthApplyCreate() { m.clusterAuthApplyCreateTotal.Add(1) }
+func (m *Metrics) IncClusterAuthApplyUpdate() { m.clusterAuthApplyUpdateTotal.Add(1) }
+func (m *Metrics) IncClusterAuthApplyRevoke() { m.clusterAuthApplyRevokeTotal.Add(1) }
+func (m *Metrics) IncClusterAuthApplyDelete() { m.clusterAuthApplyDeleteTotal.Add(1) }
+func (m *Metrics) IncClusterAuthApplyRotate() { m.clusterAuthApplyRotateTotal.Add(1) }
+func (m *Metrics) IncClusterAuthRejected()    { m.clusterAuthRejectedTotal.Add(1) }
+
+// Phase A.1 (RBAC): one Inc method per command type + a single rejected
+// counter. Same shape as the Phase A auth counters above.
+func (m *Metrics) IncClusterRBACApplyCreateOrganization() {
+	m.clusterRBACApplyCreateOrganizationTotal.Add(1)
+}
+func (m *Metrics) IncClusterRBACApplyUpdateOrganization() {
+	m.clusterRBACApplyUpdateOrganizationTotal.Add(1)
+}
+func (m *Metrics) IncClusterRBACApplyDeleteOrganization() {
+	m.clusterRBACApplyDeleteOrganizationTotal.Add(1)
+}
+func (m *Metrics) IncClusterRBACApplyCreateTeam() { m.clusterRBACApplyCreateTeamTotal.Add(1) }
+func (m *Metrics) IncClusterRBACApplyUpdateTeam() { m.clusterRBACApplyUpdateTeamTotal.Add(1) }
+func (m *Metrics) IncClusterRBACApplyDeleteTeam() { m.clusterRBACApplyDeleteTeamTotal.Add(1) }
+func (m *Metrics) IncClusterRBACApplyCreateRole() { m.clusterRBACApplyCreateRoleTotal.Add(1) }
+func (m *Metrics) IncClusterRBACApplyUpdateRole() { m.clusterRBACApplyUpdateRoleTotal.Add(1) }
+func (m *Metrics) IncClusterRBACApplyDeleteRole() { m.clusterRBACApplyDeleteRoleTotal.Add(1) }
+func (m *Metrics) IncClusterRBACApplyCreateMeasurementPermission() {
+	m.clusterRBACApplyCreateMeasurementPermissionTotal.Add(1)
+}
+func (m *Metrics) IncClusterRBACApplyDeleteMeasurementPermission() {
+	m.clusterRBACApplyDeleteMeasurementPermissionTotal.Add(1)
+}
+func (m *Metrics) IncClusterRBACApplyAddTokenToTeam() {
+	m.clusterRBACApplyAddTokenToTeamTotal.Add(1)
+}
+func (m *Metrics) IncClusterRBACApplyRemoveTokenFromTeam() {
+	m.clusterRBACApplyRemoveTokenFromTeamTotal.Add(1)
+}
+func (m *Metrics) IncClusterRBACRejected()        { m.clusterRBACRejectedTotal.Add(1) }
+func (m *Metrics) IncClusterRBACCascadeRejected() { m.clusterRBACCascadeRejectedTotal.Add(1) }
+
+// Snapshot returns all metrics as a map (for JSON endpoint)
+func (m *Metrics) Snapshot() map[string]interface{} {
+	var memStats runtime.MemStats
+	runtime.ReadMemStats(&memStats)
+
+	return map[string]interface{}{
+		// Process info
+		"uptime_seconds": time.Since(m.startTime).Seconds(),
+		"goroutines":     runtime.NumGoroutine(),
+		"go_version":     runtime.Version(),
+		"num_cpu":        runtime.NumCPU(),
+		"gomaxprocs":     runtime.GOMAXPROCS(0),
+
+		// Memory (Go runtime)
+		"memory_alloc_bytes":       memStats.Alloc,
+		"memory_total_alloc_bytes": memStats.TotalAlloc,
+		"memory_sys_bytes":         memStats.Sys,
+		"memory_heap_alloc_bytes":  memStats.HeapAlloc,
+		"memory_heap_sys_bytes":    memStats.HeapSys,
+		"memory_heap_inuse_bytes":  memStats.HeapInuse,
+		"memory_stack_inuse_bytes": memStats.StackInuse,
+		"gc_cycles":                memStats.NumGC,
+		"gc_pause_total_ns":        memStats.PauseTotalNs,
+
+		// HTTP
+		"http_requests_total":   m.httpRequestsTotal.Load(),
+		"http_requests_success": m.httpRequestsSuccess.Load(),
+		"http_requests_error":   m.httpRequestsError.Load(),
+		"http_latency_sum_us":   m.httpLatencySum.Load(),
+		"http_latency_count":    m.httpLatencyCount.Load(),
+
+		// Ingestion
+		"ingest_records_total": m.ingestRecordsTotal.Load(),
+		"ingest_bytes_total":   m.ingestBytesTotal.Load(),
+		"ingest_batches_total": m.ingestBatchesTotal.Load(),
+		"ingest_errors_total":  m.ingestErrorsTotal.Load(),
+
+		// MessagePack
+		"msgpack_requests_total": m.msgpackRequestsTotal.Load(),
+		"msgpack_records_total":  m.msgpackRecordsTotal.Load(),
+		"msgpack_bytes_total":    m.msgpackBytesTotal.Load(),
+
+		// Line Protocol
+		"lineprotocol_requests_total": m.lineprotocolRequestsTotal.Load(),
+		"lineprotocol_records_total":  m.lineprotocolRecordsTotal.Load(),
+		"lineprotocol_bytes_total":    m.lineprotocolBytesTotal.Load(),
+
+		// Query
+		"query_requests_total": m.queryRequestsTotal.Load(),
+		"query_success_total":  m.querySuccessTotal.Load(),
+		"query_errors_total":   m.queryErrorsTotal.Load(),
+		"query_timeouts_total": m.queryTimeoutsTotal.Load(),
+		"query_slow_total":     m.querySlowTotal.Load(),
+		"query_rows_total":     m.queryRowsTotal.Load(),
+		"query_latency_sum_us": m.queryLatencySum.Load(),
+		"query_latency_count":  m.queryLatencyCount.Load(),
+
+		"query_client_disconnects_arrow_ipc_total":  m.queryDisconnectsArrowIPC.Load(),
+		"query_client_disconnects_arrow_json_total": m.queryDisconnectsArrowJSON.Load(),
+		"query_client_disconnects_sql_json_total":   m.queryDisconnectsSQLJSON.Load(),
+
+		// Buffer
+		"buffer_records_buffered":     m.bufferRecordsBuffered.Load(),
+		"buffer_records_written":      m.bufferRecordsWritten.Load(),
+		"buffer_flushes_total":        m.bufferFlushesTotal.Load(),
+		"buffer_errors_total":         m.bufferErrorsTotal.Load(),
+		"buffer_flush_failures_total": m.bufferFlushFailures.Load(),
+		"buffer_queue_depth":          m.bufferQueueDepth.Load(),
+
+		// Storage
+		"storage_writes_total":      m.storageWritesTotal.Load(),
+		"storage_write_bytes_total": m.storageWriteBytesTotal.Load(),
+		"storage_reads_total":       m.storageReadsTotal.Load(),
+		"storage_read_bytes_total":  m.storageReadBytesTotal.Load(),
+		"storage_errors_total":      m.storageErrorsTotal.Load(),
+
+		// Compaction
+		"compaction_jobs_total":          m.compactionJobsTotal.Load(),
+		"compaction_jobs_success":        m.compactionJobsSuccess.Load(),
+		"compaction_jobs_failed":         m.compactionJobsFailed.Load(),
+		"compaction_files_compacted":     m.compactionFilesCompacted.Load(),
+		"compaction_bytes_read":          m.compactionBytesRead.Load(),
+		"compaction_bytes_written":       m.compactionBytesWritten.Load(),
+		"compaction_manifests_recovered": m.compactionManifestsRecovered.Load(),
+
+		// Auth
+		"auth_requests_total": m.authRequestsTotal.Load(),
+		"auth_cache_hits":     m.authCacheHits.Load(),
+		"auth_cache_misses":   m.authCacheMisses.Load(),
+		"auth_failures_total": m.authFailuresTotal.Load(),
+
+		// Database
+		"db_connections_open":   m.dbConnectionsOpen.Load(),
+		"db_connections_in_use": m.dbConnectionsInUse.Load(),
+		"db_connections_idle":   m.dbConnectionsIdle.Load(),
+		"db_queries_total":      m.dbQueriesTotal.Load(),
+		"db_query_errors_total": m.dbQueryErrorsTotal.Load(),
+
+		// Audit
+		"audit_events_total": m.auditEventsTotal.Load(),
+		"audit_write_errors": m.auditWriteErrors.Load(),
+
+		// MQTT
+		"mqtt_messages_received": m.mqttMessagesReceived.Load(),
+		"mqtt_messages_failed":   m.mqttMessagesFailed.Load(),
+		"mqtt_bytes_received":    m.mqttBytesReceived.Load(),
+		"mqtt_decode_success":    m.mqttDecodeSuccess.Load(),
+		"mqtt_decode_errors":     m.mqttDecodeErrors.Load(),
+		"mqtt_connected":         m.mqttConnected.Load(),
+		"mqtt_reconnects":        m.mqttReconnects.Load(),
+
+		// WAL
+		"wal_records_preserved": m.walRecordsPreserved.Load(),
+		"wal_recovery_total":    m.walRecoveryTotal.Load(),
+		"wal_recovery_records":  m.walRecoveryRecords.Load(),
+		"wal_dropped_entries":   m.walDroppedEntries.Load(),
+		"wal_failed_writes":     m.walFailedWrites.Load(),
+
+		// Decompression Pool
+		"decomp_buffer_discards": m.decompBufferDiscards.Load(),
+
+		// Governance
+		"governance_rate_limited_total":    m.governanceRateLimited.Load(),
+		"governance_quota_exhausted_total": m.governanceQuotaExhausted.Load(),
+		"governance_policies_active":       m.governancePoliciesActive.Load(),
+
+		// Query Management
+		"query_mgmt_active_queries":  m.queryMgmtActiveQueries.Load(),
+		"query_mgmt_cancelled_total": m.queryMgmtCancelledTotal.Load(),
+		"query_mgmt_history_size":    m.queryMgmtHistorySize.Load(),
+
+		// Replication
+		"replication_entries_dropped_total": m.replicationEntriesDroppedTotal.Load(),
+		"replication_sequence_gaps_total":   m.replicationSequenceGapsTotal.Load(),
+
+		// Cluster FSM security (Enterprise)
+		"cluster_manifest_rejected_paths_total": m.clusterManifestRejectedPathsTotal.Load(),
+
+		// Cluster Auth (Enterprise, Phase A)
+		"cluster_auth_apply_create_total": m.clusterAuthApplyCreateTotal.Load(),
+		"cluster_auth_apply_update_total": m.clusterAuthApplyUpdateTotal.Load(),
+		"cluster_auth_apply_revoke_total": m.clusterAuthApplyRevokeTotal.Load(),
+		"cluster_auth_apply_delete_total": m.clusterAuthApplyDeleteTotal.Load(),
+		"cluster_auth_apply_rotate_total": m.clusterAuthApplyRotateTotal.Load(),
+		"cluster_auth_rejected_total":     m.clusterAuthRejectedTotal.Load(),
+
+		// Cluster RBAC (Enterprise, Phase A.1)
+		"cluster_rbac_apply_create_organization_total":           m.clusterRBACApplyCreateOrganizationTotal.Load(),
+		"cluster_rbac_apply_update_organization_total":           m.clusterRBACApplyUpdateOrganizationTotal.Load(),
+		"cluster_rbac_apply_delete_organization_total":           m.clusterRBACApplyDeleteOrganizationTotal.Load(),
+		"cluster_rbac_apply_create_team_total":                   m.clusterRBACApplyCreateTeamTotal.Load(),
+		"cluster_rbac_apply_update_team_total":                   m.clusterRBACApplyUpdateTeamTotal.Load(),
+		"cluster_rbac_apply_delete_team_total":                   m.clusterRBACApplyDeleteTeamTotal.Load(),
+		"cluster_rbac_apply_create_role_total":                   m.clusterRBACApplyCreateRoleTotal.Load(),
+		"cluster_rbac_apply_update_role_total":                   m.clusterRBACApplyUpdateRoleTotal.Load(),
+		"cluster_rbac_apply_delete_role_total":                   m.clusterRBACApplyDeleteRoleTotal.Load(),
+		"cluster_rbac_apply_create_measurement_permission_total": m.clusterRBACApplyCreateMeasurementPermissionTotal.Load(),
+		"cluster_rbac_apply_delete_measurement_permission_total": m.clusterRBACApplyDeleteMeasurementPermissionTotal.Load(),
+		"cluster_rbac_apply_add_token_to_team_total":             m.clusterRBACApplyAddTokenToTeamTotal.Load(),
+		"cluster_rbac_apply_remove_token_from_team_total":        m.clusterRBACApplyRemoveTokenFromTeamTotal.Load(),
+		"cluster_rbac_rejected_total":                            m.clusterRBACRejectedTotal.Load(),
+		"cluster_rbac_cascade_rejected_total":                    m.clusterRBACCascadeRejectedTotal.Load(),
+	}
+}
+
+// PrometheusFormat returns metrics in Prometheus text exposition format
+func (m *Metrics) PrometheusFormat() string {
+	var memStats runtime.MemStats
+	runtime.ReadMemStats(&memStats)
+
+	uptimeSeconds := time.Since(m.startTime).Seconds()
+
+	// Build Prometheus format
+	var b []byte
+	b = append(b, "# HELP arc_uptime_seconds Time since Arc started\n"...)
+	b = append(b, "# TYPE arc_uptime_seconds gauge\n"...)
+	b = appendMetric(b, "arc_uptime_seconds", uptimeSeconds)
+
+	b = append(b, "# HELP arc_goroutines Number of goroutines\n"...)
+	b = append(b, "# TYPE arc_goroutines gauge\n"...)
+	b = appendMetric(b, "arc_goroutines", float64(runtime.NumGoroutine()))
+
+	// Memory metrics
+	b = append(b, "# HELP arc_memory_alloc_bytes Current allocated memory\n"...)
+	b = append(b, "# TYPE arc_memory_alloc_bytes gauge\n"...)
+	b = appendMetric(b, "arc_memory_alloc_bytes", float64(memStats.Alloc))
+
+	b = append(b, "# HELP arc_memory_heap_alloc_bytes Heap memory allocated\n"...)
+	b = append(b, "# TYPE arc_memory_heap_alloc_bytes gauge\n"...)
+	b = appendMetric(b, "arc_memory_heap_alloc_bytes", float64(memStats.HeapAlloc))
+
+	b = append(b, "# HELP arc_memory_sys_bytes Total memory obtained from system\n"...)
+	b = append(b, "# TYPE arc_memory_sys_bytes gauge\n"...)
+	b = appendMetric(b, "arc_memory_sys_bytes", float64(memStats.Sys))
+
+	b = append(b, "# HELP arc_gc_cycles_total Total number of GC cycles\n"...)
+	b = append(b, "# TYPE arc_gc_cycles_total counter\n"...)
+	b = appendMetric(b, "arc_gc_cycles_total", float64(memStats.NumGC))
+
+	// HTTP metrics
+	b = append(b, "# HELP arc_http_requests_total Total HTTP requests\n"...)
+	b = append(b, "# TYPE arc_http_requests_total counter\n"...)
+	b = appendMetric(b, "arc_http_requests_total", float64(m.httpRequestsTotal.Load()))
+
+	b = append(b, "# HELP arc_http_requests_success_total Successful HTTP requests\n"...)
+	b = append(b, "# TYPE arc_http_requests_success_total counter\n"...)
+	b = appendMetric(b, "arc_http_requests_success_total", float64(m.httpRequestsSuccess.Load()))
+
+	b = append(b, "# HELP arc_http_requests_error_total Failed HTTP requests\n"...)
+	b = append(b, "# TYPE arc_http_requests_error_total counter\n"...)
+	b = appendMetric(b, "arc_http_requests_error_total", float64(m.httpRequestsError.Load()))
+
+	// HTTP latency histogram
+	b = append(b, "# HELP arc_http_latency_seconds HTTP request latency\n"...)
+	b = append(b, "# TYPE arc_http_latency_seconds histogram\n"...)
+	bucketLabels := []string{"0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "+Inf"}
+	var cumulative int64
+	for i, label := range bucketLabels {
+		cumulative += m.httpLatencyBuckets[i].Load()
+		b = appendMetricWithLabel(b, "arc_http_latency_seconds_bucket", "le", label, float64(cumulative))
+	}
+	b = appendMetric(b, "arc_http_latency_seconds_sum", float64(m.httpLatencySum.Load())/1000000.0)
+	b = appendMetric(b, "arc_http_latency_seconds_count", float64(m.httpLatencyCount.Load()))
+
+	// Ingestion metrics
+	b = append(b, "# HELP arc_ingest_records_total Total records ingested\n"...)
+	b = append(b, "# TYPE arc_ingest_records_total counter\n"...)
+	b = appendMetric(b, "arc_ingest_records_total", float64(m.ingestRecordsTotal.Load()))
+
+	b = append(b, "# HELP arc_ingest_bytes_total Total bytes ingested\n"...)
+	b = append(b, "# TYPE arc_ingest_bytes_total counter\n"...)
+	b = appendMetric(b, "arc_ingest_bytes_total", float64(m.ingestBytesTotal.Load()))
+
+	b = append(b, "# HELP arc_ingest_batches_total Total batches ingested\n"...)
+	b = append(b, "# TYPE arc_ingest_batches_total counter\n"...)
+	b = appendMetric(b, "arc_ingest_batches_total", float64(m.ingestBatchesTotal.Load()))
+
+	b = append(b, "# HELP arc_ingest_errors_total Total ingestion errors\n"...)
+	b = append(b, "# TYPE arc_ingest_errors_total counter\n"...)
+	b = appendMetric(b, "arc_ingest_errors_total", float64(m.ingestErrorsTotal.Load()))
+
+	// MessagePack metrics
+	b = append(b, "# HELP arc_msgpack_requests_total Total MessagePack requests\n"...)
+	b = append(b, "# TYPE arc_msgpack_requests_total counter\n"...)
+	b = appendMetric(b, "arc_msgpack_requests_total", float64(m.msgpackRequestsTotal.Load()))
+
+	b = append(b, "# HELP arc_msgpack_records_total Total records via MessagePack\n"...)
+	b = append(b, "# TYPE arc_msgpack_records_total counter\n"...)
+	b = appendMetric(b, "arc_msgpack_records_total", float64(m.msgpackRecordsTotal.Load()))
+
+	// Line Protocol metrics
+	b = append(b, "# HELP arc_lineprotocol_requests_total Total Line Protocol requests\n"...)
+	b = append(b, "# TYPE arc_lineprotocol_requests_total counter\n"...)
+	b = appendMetric(b, "arc_lineprotocol_requests_total", float64(m.lineprotocolRequestsTotal.Load()))
+
+	b = append(b, "# HELP arc_lineprotocol_records_total Total records via Line Protocol\n"...)
+	b = append(b, "# TYPE arc_lineprotocol_records_total counter\n"...)
+	b = appendMetric(b, "arc_lineprotocol_records_total", float64(m.lineprotocolRecordsTotal.Load()))
+
+	// Query metrics
+	b = append(b, "# HELP arc_query_requests_total Total query requests\n"...)
+	b = append(b, "# TYPE arc_query_requests_total counter\n"...)
+	b = appendMetric(b, "arc_query_requests_total", float64(m.queryRequestsTotal.Load()))
+
+	b = append(b, "# HELP arc_query_success_total Successful queries\n"...)
+	b = append(b, "# TYPE arc_query_success_total counter\n"...)
+	b = appendMetric(b, "arc_query_success_total", float64(m.querySuccessTotal.Load()))
+
+	b = append(b, "# HELP arc_query_errors_total Failed queries\n"...)
+	b = append(b, "# TYPE arc_query_errors_total counter\n"...)
+	b = appendMetric(b, "arc_query_errors_total", float64(m.queryErrorsTotal.Load()))
+
+	b = append(b, "# HELP arc_query_timeouts_total Queries that exceeded timeout\n"...)
+	b = append(b, "# TYPE arc_query_timeouts_total counter\n"...)
+	b = appendMetric(b, "arc_query_timeouts_total", float64(m.queryTimeoutsTotal.Load()))
+
+	b = append(b, "# HELP arc_slow_queries_total Queries that exceeded slow query threshold\n"...)
+	b = append(b, "# TYPE arc_slow_queries_total counter\n"...)
+	b = appendMetric(b, "arc_slow_queries_total", float64(m.querySlowTotal.Load()))
+
+	b = append(b, "# HELP arc_query_rows_total Total rows returned by queries\n"...)
+	b = append(b, "# TYPE arc_query_rows_total counter\n"...)
+	b = appendMetric(b, "arc_query_rows_total", float64(m.queryRowsTotal.Load()))
+
+	// Per-handler client-disconnect counters. The `path` label
+	// distinguishes Arrow IPC (grafana-arrow-datasource style),
+	// Arrow-to-JSON (duckdb_arrow build serving /api/v1/query), and
+	// pure database/sql JSON (default build). Operators alert on a
+	// rising rate per path to correlate with RSS profiles + dashboard
+	// behaviour (#426).
+	b = append(b, "# HELP arc_query_client_disconnects_total Streaming queries the client closed mid-response, by handler path\n"...)
+	b = append(b, "# TYPE arc_query_client_disconnects_total counter\n"...)
+	b = appendMetricWithLabel(b, "arc_query_client_disconnects_total", "path", DisconnectPathArrowIPC, float64(m.queryDisconnectsArrowIPC.Load()))
+	b = appendMetricWithLabel(b, "arc_query_client_disconnects_total", "path", DisconnectPathArrowJSON, float64(m.queryDisconnectsArrowJSON.Load()))
+	b = appendMetricWithLabel(b, "arc_query_client_disconnects_total", "path", DisconnectPathSQLJSON, float64(m.queryDisconnectsSQLJSON.Load()))
+
+	// Buffer metrics
+	b = append(b, "# HELP arc_buffer_records_buffered Records currently buffered\n"...)
+	b = append(b, "# TYPE arc_buffer_records_buffered gauge\n"...)
+	b = appendMetric(b, "arc_buffer_records_buffered", float64(m.bufferRecordsBuffered.Load()))
+
+	b = append(b, "# HELP arc_buffer_records_written_total Records written to storage\n"...)
+	b = append(b, "# TYPE arc_buffer_records_written_total counter\n"...)
+	b = appendMetric(b, "arc_buffer_records_written_total", float64(m.bufferRecordsWritten.Load()))
+
+	b = append(b, "# HELP arc_buffer_flushes_total Total buffer flushes\n"...)
+	b = append(b, "# TYPE arc_buffer_flushes_total counter\n"...)
+	b = appendMetric(b, "arc_buffer_flushes_total", float64(m.bufferFlushesTotal.Load()))
+
+	b = append(b, "# HELP arc_buffer_flush_failures_total Total buffer flush failures preserved for WAL recovery\n"...)
+	b = append(b, "# TYPE arc_buffer_flush_failures_total counter\n"...)
+	b = appendMetric(b, "arc_buffer_flush_failures_total", float64(m.bufferFlushFailures.Load()))
+
+	b = append(b, "# HELP arc_buffer_queue_depth Current flush queue depth\n"...)
+	b = append(b, "# TYPE arc_buffer_queue_depth gauge\n"...)
+	b = appendMetric(b, "arc_buffer_queue_depth", float64(m.bufferQueueDepth.Load()))
+
+	// Storage metrics
+	b = append(b, "# HELP arc_storage_writes_total Total storage writes\n"...)
+	b = append(b, "# TYPE arc_storage_writes_total counter\n"...)
+	b = appendMetric(b, "arc_storage_writes_total", float64(m.storageWritesTotal.Load()))
+
+	b = append(b, "# HELP arc_storage_write_bytes_total Total bytes written to storage\n"...)
+	b = append(b, "# TYPE arc_storage_write_bytes_total counter\n"...)
+	b = appendMetric(b, "arc_storage_write_bytes_total", float64(m.storageWriteBytesTotal.Load()))
+
+	b = append(b, "# HELP arc_storage_reads_total Total storage reads\n"...)
+	b = append(b, "# TYPE arc_storage_reads_total counter\n"...)
+	b = appendMetric(b, "arc_storage_reads_total", float64(m.storageReadsTotal.Load()))
+
+	b = append(b, "# HELP arc_storage_read_bytes_total Total bytes read from storage\n"...)
+	b = append(b, "# TYPE arc_storage_read_bytes_total counter\n"...)
+	b = appendMetric(b, "arc_storage_read_bytes_total", float64(m.storageReadBytesTotal.Load()))
+
+	b = append(b, "# HELP arc_storage_errors_total Total storage errors\n"...)
+	b = append(b, "# TYPE arc_storage_errors_total counter\n"...)
+	b = appendMetric(b, "arc_storage_errors_total", float64(m.storageErrorsTotal.Load()))
+
+	// Compaction metrics
+	b = append(b, "# HELP arc_compaction_jobs_total Total compaction jobs\n"...)
+	b = append(b, "# TYPE arc_compaction_jobs_total counter\n"...)
+	b = appendMetric(b, "arc_compaction_jobs_total", float64(m.compactionJobsTotal.Load()))
+
+	b = append(b, "# HELP arc_compaction_jobs_success_total Successful compaction jobs\n"...)
+	b = append(b, "# TYPE arc_compaction_jobs_success_total counter\n"...)
+	b = appendMetric(b, "arc_compaction_jobs_success_total", float64(m.compactionJobsSuccess.Load()))
+
+	b = append(b, "# HELP arc_compaction_jobs_failed_total Failed compaction jobs\n"...)
+	b = append(b, "# TYPE arc_compaction_jobs_failed_total counter\n"...)
+	b = appendMetric(b, "arc_compaction_jobs_failed_total", float64(m.compactionJobsFailed.Load()))
+
+	b = append(b, "# HELP arc_compaction_manifests_recovered_total Compaction manifests recovered after crash\n"...)
+	b = append(b, "# TYPE arc_compaction_manifests_recovered_total counter\n"...)
+	b = appendMetric(b, "arc_compaction_manifests_recovered_total", float64(m.compactionManifestsRecovered.Load()))
+
+	// Auth metrics
+	b = append(b, "# HELP arc_auth_requests_total Total authentication requests\n"...)
+	b = append(b, "# TYPE arc_auth_requests_total counter\n"...)
+	b = appendMetric(b, "arc_auth_requests_total", float64(m.authRequestsTotal.Load()))
+
+	b = append(b, "# HELP arc_auth_cache_hits_total Auth cache hits\n"...)
+	b = append(b, "# TYPE arc_auth_cache_hits_total counter\n"...)
+	b = appendMetric(b, "arc_auth_cache_hits_total", float64(m.authCacheHits.Load()))
+
+	b = append(b, "# HELP arc_auth_cache_misses_total Auth cache misses\n"...)
+	b = append(b, "# TYPE arc_auth_cache_misses_total counter\n"...)
+	b = appendMetric(b, "arc_auth_cache_misses_total", float64(m.authCacheMisses.Load()))
+
+	// Database metrics
+	b = append(b, "# HELP arc_db_connections_open Open database connections\n"...)
+	b = append(b, "# TYPE arc_db_connections_open gauge\n"...)
+	b = appendMetric(b, "arc_db_connections_open", float64(m.dbConnectionsOpen.Load()))
+
+	b = append(b, "# HELP arc_db_connections_in_use Database connections in use\n"...)
+	b = append(b, "# TYPE arc_db_connections_in_use gauge\n"...)
+	b = appendMetric(b, "arc_db_connections_in_use", float64(m.dbConnectionsInUse.Load()))
+
+	b = append(b, "# HELP arc_db_queries_total Total database queries\n"...)
+	b = append(b, "# TYPE arc_db_queries_total counter\n"...)
+	b = appendMetric(b, "arc_db_queries_total", float64(m.dbQueriesTotal.Load()))
+
+	// Audit metrics
+	b = append(b, "# HELP arc_audit_events_total Total audit log events\n"...)
+	b = append(b, "# TYPE arc_audit_events_total counter\n"...)
+	b = appendMetric(b, "arc_audit_events_total", float64(m.auditEventsTotal.Load()))
+
+	b = append(b, "# HELP arc_audit_write_errors_total Total audit log write errors\n"...)
+	b = append(b, "# TYPE arc_audit_write_errors_total counter\n"...)
+	b = appendMetric(b, "arc_audit_write_errors_total", float64(m.auditWriteErrors.Load()))
+
+	// MQTT metrics
+	b = append(b, "# HELP arc_mqtt_messages_received_total Total MQTT messages received\n"...)
+	b = append(b, "# TYPE arc_mqtt_messages_received_total counter\n"...)
+	b = appendMetric(b, "arc_mqtt_messages_received_total", float64(m.mqttMessagesReceived.Load()))
+
+	b = append(b, "# HELP arc_mqtt_messages_failed_total Total MQTT messages that failed processing\n"...)
+	b = append(b, "# TYPE arc_mqtt_messages_failed_total counter\n"...)
+	b = appendMetric(b, "arc_mqtt_messages_failed_total", float64(m.mqttMessagesFailed.Load()))
+
+	b = append(b, "# HELP arc_mqtt_bytes_received_total Total bytes received via MQTT\n"...)
+	b = append(b, "# TYPE arc_mqtt_bytes_received_total counter\n"...)
+	b = appendMetric(b, "arc_mqtt_bytes_received_total", float64(m.mqttBytesReceived.Load()))
+
+	b = append(b, "# HELP arc_mqtt_decode_success_total Successful MQTT message decodes\n"...)
+	b = append(b, "# TYPE arc_mqtt_decode_success_total counter\n"...)
+	b = appendMetric(b, "arc_mqtt_decode_success_total", float64(m.mqttDecodeSuccess.Load()))
+
+	b = append(b, "# HELP arc_mqtt_decode_errors_total MQTT message decode errors\n"...)
+	b = append(b, "# TYPE arc_mqtt_decode_errors_total counter\n"...)
+	b = appendMetric(b, "arc_mqtt_decode_errors_total", float64(m.mqttDecodeErrors.Load()))
+
+	b = append(b, "# HELP arc_mqtt_connected MQTT connection status (1=connected, 0=disconnected)\n"...)
+	b = append(b, "# TYPE arc_mqtt_connected gauge\n"...)
+	b = appendMetric(b, "arc_mqtt_connected", float64(m.mqttConnected.Load()))
+
+	b = append(b, "# HELP arc_mqtt_reconnects_total Total MQTT reconnection attempts\n"...)
+	b = append(b, "# TYPE arc_mqtt_reconnects_total counter\n"...)
+	b = appendMetric(b, "arc_mqtt_reconnects_total", float64(m.mqttReconnects.Load()))
+
+	// WAL metrics
+	b = append(b, "# HELP arc_wal_records_preserved_total Records preserved in WAL for recovery\n"...)
+	b = append(b, "# TYPE arc_wal_records_preserved_total counter\n"...)
+	b = appendMetric(b, "arc_wal_records_preserved_total", float64(m.walRecordsPreserved.Load()))
+
+	b = append(b, "# HELP arc_wal_recovery_total Successful WAL recovery operations\n"...)
+	b = append(b, "# TYPE arc_wal_recovery_total counter\n"...)
+	b = appendMetric(b, "arc_wal_recovery_total", float64(m.walRecoveryTotal.Load()))
+
+	b = append(b, "# HELP arc_wal_recovery_records_total Total records recovered from WAL\n"...)
+	b = append(b, "# TYPE arc_wal_recovery_records_total counter\n"...)
+	b = appendMetric(b, "arc_wal_recovery_records_total", float64(m.walRecoveryRecords.Load()))
+
+	b = append(b, "# HELP arc_wal_dropped_entries_total WAL entries dropped due to full buffer\n"...)
+	b = append(b, "# TYPE arc_wal_dropped_entries_total counter\n"...)
+	b = appendMetric(b, "arc_wal_dropped_entries_total", float64(m.walDroppedEntries.Load()))
+
+	b = append(b, "# HELP arc_wal_failed_writes_total WAL write failures\n"...)
+	b = append(b, "# TYPE arc_wal_failed_writes_total counter\n"...)
+	b = appendMetric(b, "arc_wal_failed_writes_total", float64(m.walFailedWrites.Load()))
+
+	// Decompression pool metrics
+	b = append(b, "# HELP arc_decomp_buffer_discards_total Oversized decompression buffers not returned to pool\n"...)
+	b = append(b, "# TYPE arc_decomp_buffer_discards_total counter\n"...)
+	b = appendMetric(b, "arc_decomp_buffer_discards_total", float64(m.decompBufferDiscards.Load()))
+
+	// Governance metrics
+	b = append(b, "# HELP arc_governance_rate_limited_total Queries rejected by rate limiting\n"...)
+	b = append(b, "# TYPE arc_governance_rate_limited_total counter\n"...)
+	b = appendMetric(b, "arc_governance_rate_limited_total", float64(m.governanceRateLimited.Load()))
+
+	b = append(b, "# HELP arc_governance_quota_exhausted_total Queries rejected by quota exhaustion\n"...)
+	b = append(b, "# TYPE arc_governance_quota_exhausted_total counter\n"...)
+	b = appendMetric(b, "arc_governance_quota_exhausted_total", float64(m.governanceQuotaExhausted.Load()))
+
+	b = append(b, "# HELP arc_governance_policies_active Number of active governance policies\n"...)
+	b = append(b, "# TYPE arc_governance_policies_active gauge\n"...)
+	b = appendMetric(b, "arc_governance_policies_active", float64(m.governancePoliciesActive.Load()))
+
+	// Query Management metrics
+	b = append(b, "# HELP arc_query_mgmt_active_queries Currently running tracked queries\n"...)
+	b = append(b, "# TYPE arc_query_mgmt_active_queries gauge\n"...)
+	b = appendMetric(b, "arc_query_mgmt_active_queries", float64(m.queryMgmtActiveQueries.Load()))
+
+	b = append(b, "# HELP arc_query_mgmt_cancelled_total Total queries cancelled via management API\n"...)
+	b = append(b, "# TYPE arc_query_mgmt_cancelled_total counter\n"...)
+	b = appendMetric(b, "arc_query_mgmt_cancelled_total", float64(m.queryMgmtCancelledTotal.Load()))
+
+	b = append(b, "# HELP arc_query_mgmt_history_size Completed queries in history buffer\n"...)
+	b = append(b, "# TYPE arc_query_mgmt_history_size gauge\n"...)
+	b = appendMetric(b, "arc_query_mgmt_history_size", float64(m.queryMgmtHistorySize.Load()))
+
+	// Replication metrics
+	b = append(b, "# HELP arc_replication_entries_dropped_total Total replication entries dropped due to full buffer\n"...)
+	b = append(b, "# TYPE arc_replication_entries_dropped_total counter\n"...)
+	b = appendMetric(b, "arc_replication_entries_dropped_total", float64(m.replicationEntriesDroppedTotal.Load()))
+
+	b = append(b, "# HELP arc_replication_sequence_gaps_total Total sequence gaps detected on replication receivers\n"...)
+	b = append(b, "# TYPE arc_replication_sequence_gaps_total counter\n"...)
+	b = appendMetric(b, "arc_replication_sequence_gaps_total", float64(m.replicationSequenceGapsTotal.Load()))
+
+	// Cluster FSM security metrics (Enterprise — see GHSA-f85q-mvg8-qf37)
+	b = append(b, "# HELP arc_cluster_manifest_rejected_paths_total Total manifest path proposals refused by the cluster FSM. Non-zero growth indicates a peer/snapshot/log entry proposed a path validation refused (URL scheme, absolute, parent-traversal, NUL, oversize).\n"...)
+	b = append(b, "# TYPE arc_cluster_manifest_rejected_paths_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_manifest_rejected_paths_total", float64(m.clusterManifestRejectedPathsTotal.Load()))
+
+	// Cluster Auth metrics (Enterprise, Phase A — Cluster Auth Convergence).
+	// apply_* counters increment per applied token command, per node — so
+	// every node in a healthy cluster sees the same monotonic count
+	// (they all apply the same Raft log). rejected_total counts applier-
+	// side validation refusals; non-zero growth is the security alerting
+	// signal that something is proposing invalid tokens.
+	b = append(b, "# HELP arc_cluster_auth_apply_create_total Total CommandCreateToken applies on this node.\n"...)
+	b = append(b, "# TYPE arc_cluster_auth_apply_create_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_auth_apply_create_total", float64(m.clusterAuthApplyCreateTotal.Load()))
+	b = append(b, "# HELP arc_cluster_auth_apply_update_total Total CommandUpdateToken applies on this node.\n"...)
+	b = append(b, "# TYPE arc_cluster_auth_apply_update_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_auth_apply_update_total", float64(m.clusterAuthApplyUpdateTotal.Load()))
+	b = append(b, "# HELP arc_cluster_auth_apply_revoke_total Total CommandRevokeToken applies on this node.\n"...)
+	b = append(b, "# TYPE arc_cluster_auth_apply_revoke_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_auth_apply_revoke_total", float64(m.clusterAuthApplyRevokeTotal.Load()))
+	b = append(b, "# HELP arc_cluster_auth_apply_delete_total Total CommandDeleteToken applies on this node.\n"...)
+	b = append(b, "# TYPE arc_cluster_auth_apply_delete_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_auth_apply_delete_total", float64(m.clusterAuthApplyDeleteTotal.Load()))
+	b = append(b, "# HELP arc_cluster_auth_apply_rotate_total Total CommandRotateToken applies on this node.\n"...)
+	b = append(b, "# TYPE arc_cluster_auth_apply_rotate_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_auth_apply_rotate_total", float64(m.clusterAuthApplyRotateTotal.Load()))
+	b = append(b, "# HELP arc_cluster_auth_rejected_total Total token command applies refused by FSM-side validation. Non-zero growth indicates a proposer is submitting malformed tokens; alert.\n"...)
+	b = append(b, "# TYPE arc_cluster_auth_rejected_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_auth_rejected_total", float64(m.clusterAuthRejectedTotal.Load()))
+
+	// Cluster RBAC apply counters (Enterprise, Phase A.1). Same shape as
+	// the auth counters above — one per command type, monotonic per node,
+	// every node in a healthy cluster sees the same count (they all apply
+	// the same Raft log). rejected_total counts applier-side validation
+	// refusals across all 13 RBAC command types; non-zero growth is the
+	// security alerting signal.
+	b = append(b, "# HELP arc_cluster_rbac_apply_create_organization_total Total CommandCreateOrganization applies on this node.\n"...)
+	b = append(b, "# TYPE arc_cluster_rbac_apply_create_organization_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_rbac_apply_create_organization_total", float64(m.clusterRBACApplyCreateOrganizationTotal.Load()))
+	b = append(b, "# HELP arc_cluster_rbac_apply_update_organization_total Total CommandUpdateOrganization applies on this node.\n"...)
+	b = append(b, "# TYPE arc_cluster_rbac_apply_update_organization_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_rbac_apply_update_organization_total", float64(m.clusterRBACApplyUpdateOrganizationTotal.Load()))
+	b = append(b, "# HELP arc_cluster_rbac_apply_delete_organization_total Total CommandDeleteOrganization applies on this node.\n"...)
+	b = append(b, "# TYPE arc_cluster_rbac_apply_delete_organization_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_rbac_apply_delete_organization_total", float64(m.clusterRBACApplyDeleteOrganizationTotal.Load()))
+	b = append(b, "# HELP arc_cluster_rbac_apply_create_team_total Total CommandCreateTeam applies on this node.\n"...)
+	b = append(b, "# TYPE arc_cluster_rbac_apply_create_team_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_rbac_apply_create_team_total", float64(m.clusterRBACApplyCreateTeamTotal.Load()))
+	b = append(b, "# HELP arc_cluster_rbac_apply_update_team_total Total CommandUpdateTeam applies on this node.\n"...)
+	b = append(b, "# TYPE arc_cluster_rbac_apply_update_team_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_rbac_apply_update_team_total", float64(m.clusterRBACApplyUpdateTeamTotal.Load()))
+	b = append(b, "# HELP arc_cluster_rbac_apply_delete_team_total Total CommandDeleteTeam applies on this node.\n"...)
+	b = append(b, "# TYPE arc_cluster_rbac_apply_delete_team_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_rbac_apply_delete_team_total", float64(m.clusterRBACApplyDeleteTeamTotal.Load()))
+	b = append(b, "# HELP arc_cluster_rbac_apply_create_role_total Total CommandCreateRole applies on this node.\n"...)
+	b = append(b, "# TYPE arc_cluster_rbac_apply_create_role_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_rbac_apply_create_role_total", float64(m.clusterRBACApplyCreateRoleTotal.Load()))
+	b = append(b, "# HELP arc_cluster_rbac_apply_update_role_total Total CommandUpdateRole applies on this node.\n"...)
+	b = append(b, "# TYPE arc_cluster_rbac_apply_update_role_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_rbac_apply_update_role_total", float64(m.clusterRBACApplyUpdateRoleTotal.Load()))
+	b = append(b, "# HELP arc_cluster_rbac_apply_delete_role_total Total CommandDeleteRole applies on this node.\n"...)
+	b = append(b, "# TYPE arc_cluster_rbac_apply_delete_role_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_rbac_apply_delete_role_total", float64(m.clusterRBACApplyDeleteRoleTotal.Load()))
+	b = append(b, "# HELP arc_cluster_rbac_apply_create_measurement_permission_total Total CommandCreateMeasurementPermission applies on this node.\n"...)
+	b = append(b, "# TYPE arc_cluster_rbac_apply_create_measurement_permission_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_rbac_apply_create_measurement_permission_total", float64(m.clusterRBACApplyCreateMeasurementPermissionTotal.Load()))
+	b = append(b, "# HELP arc_cluster_rbac_apply_delete_measurement_permission_total Total CommandDeleteMeasurementPermission applies on this node.\n"...)
+	b = append(b, "# TYPE arc_cluster_rbac_apply_delete_measurement_permission_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_rbac_apply_delete_measurement_permission_total", float64(m.clusterRBACApplyDeleteMeasurementPermissionTotal.Load()))
+	b = append(b, "# HELP arc_cluster_rbac_apply_add_token_to_team_total Total CommandAddTokenToTeam applies on this node.\n"...)
+	b = append(b, "# TYPE arc_cluster_rbac_apply_add_token_to_team_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_rbac_apply_add_token_to_team_total", float64(m.clusterRBACApplyAddTokenToTeamTotal.Load()))
+	b = append(b, "# HELP arc_cluster_rbac_apply_remove_token_from_team_total Total CommandRemoveTokenFromTeam applies on this node.\n"...)
+	b = append(b, "# TYPE arc_cluster_rbac_apply_remove_token_from_team_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_rbac_apply_remove_token_from_team_total", float64(m.clusterRBACApplyRemoveTokenFromTeamTotal.Load()))
+	b = append(b, "# HELP arc_cluster_rbac_rejected_total Total RBAC command applies refused by FSM-side validation across all 13 RBAC command types. Non-zero growth indicates a proposer is submitting malformed RBAC commands; alert.\n"...)
+	b = append(b, "# TYPE arc_cluster_rbac_rejected_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_rbac_rejected_total", float64(m.clusterRBACRejectedTotal.Load()))
+	b = append(b, "# HELP arc_cluster_rbac_cascade_rejected_total Total DeleteOrganization/DeleteTeam calls refused by the proposer-side cascade-depth cap. Phase A.2 Item 2: see cluster.rbac.max_cascade_descendants. Non-zero growth means operators are issuing cascades large enough to risk FSM apply blocking past the Raft heartbeat margin; consider raising the cap or chunking the delete.\n"...)
+	b = append(b, "# TYPE arc_cluster_rbac_cascade_rejected_total counter\n"...)
+	b = appendMetric(b, "arc_cluster_rbac_cascade_rejected_total", float64(m.clusterRBACCascadeRejectedTotal.Load()))
+
+	return string(b)
+}
+
+// Helper functions for Prometheus format
+func appendMetric(b []byte, name string, value float64) []byte {
+	b = append(b, name...)
+	b = append(b, ' ')
+	b = appendFloat(b, value)
+	b = append(b, '\n')
+	return b
+}
+
+func appendMetricWithLabel(b []byte, name, labelName, labelValue string, value float64) []byte {
+	b = append(b, name...)
+	b = append(b, '{')
+	b = append(b, labelName...)
+	b = append(b, '=', '"')
+	b = append(b, labelValue...)
+	b = append(b, '"', '}', ' ')
+	b = appendFloat(b, value)
+	b = append(b, '\n')
+	return b
+}
+
+func appendFloat(b []byte, v float64) []byte {
+	// Simple float formatting - enough for metrics
+	if v == float64(int64(v)) {
+		return appendInt(b, int64(v))
+	}
+	// Format with up to 6 decimal places
+	intPart := int64(v)
+	fracPart := int64((v - float64(intPart)) * 1000000)
+	if fracPart < 0 {
+		fracPart = -fracPart
+	}
+	b = appendInt(b, intPart)
+	b = append(b, '.')
+	// Pad with zeros
+	if fracPart < 100000 {
+		b = append(b, '0')
+	}
+	if fracPart < 10000 {
+		b = append(b, '0')
+	}
+	if fracPart < 1000 {
+		b = append(b, '0')
+	}
+	if fracPart < 100 {
+		b = append(b, '0')
+	}
+	if fracPart < 10 {
+		b = append(b, '0')
+	}
+	b = appendInt(b, fracPart)
+	return b
+}
+
+func appendInt(b []byte, v int64) []byte {
+	if v < 0 {
+		b = append(b, '-')
+		v = -v
+	}
+	if v == 0 {
+		return append(b, '0')
+	}
+	var digits [20]byte
+	i := len(digits)
+	for v > 0 {
+		i--
+		digits[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return append(b, digits[i:]...)
+}

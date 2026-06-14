@@ -1,0 +1,62 @@
+# Arc Enterprise — Shared Object Storage preset.
+#
+# Uses bundled MinIO as the shared S3-compatible backend. All Arc nodes
+# read and write the same bucket. Suitable for cloud-native Kubernetes
+# deployments where MinIO (or your own S3/Azure) is the durability layer.
+#
+# To point at external S3 or Azure instead, set storage.shared.external=true
+# and configure storage.shared.endpoint/region/credentials.
+#
+# Required overrides:
+#   --set license.key=<your-license-key>
+#   --set cluster.sharedSecret.value=<strong-random-string>
+#   --set minio.credentials.rootUser=<username>
+#   --set minio.credentials.rootPassword=<strong-random-string>
+#
+# Usage:
+#   helm install arc-ent helm/arc-enterprise \
+#     -f helm/arc-enterprise/values-shared-storage.yaml \
+#     --set license.key=ARC-ENT-... \
+#     --set cluster.sharedSecret.value=$(openssl rand -hex 32) \
+#     --set minio.credentials.rootUser=arcminio \
+#     --set minio.credentials.rootPassword=$(openssl rand -hex 32)
+
+storage:
+  mode: shared
+  shared:
+    external: false
+    bucket: arc-data
+    usePathStyle: true
+    useSSL: false
+
+minio:
+  enabled: true
+  replicas: 1
+  persistence:
+    size: 100Gi
+
+writer:
+  # In shared-storage mode the writer pods all accept writes concurrently
+  # (Pattern 2 multi-writer) — a Kubernetes Service load-balances incoming
+  # writes across all healthy writer pods, and each writer PUTs to the
+  # shared bucket independently. Singleton background tasks (retention,
+  # CQ, delete) run on whichever pod is the cluster Raft leader.
+  #   replicas: 1 — single writer (lowest cost; LB still routes through
+  #                 the Service so client URLs work identically to multi)
+  #   replicas: 3 — HA + horizontal scale (Raft quorum tolerates 1 failure;
+  #                 LB routes writes round-robin across all healthy pods)
+  #   replicas: 2 — REFUSED by _validation.tpl (no failure tolerance — a
+  #                 quorum of 2 stalls Raft writes on any single-pod loss)
+  replicas: 1
+  persistence:
+    size: 20Gi                               # WAL only; bucket holds Parquet
+
+reader:
+  replicas: 2
+  # In shared mode the reader uses emptyDir (no PVC created)
+
+compactor:
+  enabled: true
+  replicas: 1
+  persistence:
+    size: 20Gi                               # scratch only; bucket holds Parquet

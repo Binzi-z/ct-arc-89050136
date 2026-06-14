@@ -1,0 +1,807 @@
+package storage
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/basekick-labs/arc/internal/metrics"
+	"github.com/rs/zerolog"
+)
+
+// Multipart upload thresholds
+const (
+	// Files larger than this will use multipart upload (100MB)
+	multipartThreshold = 100 * 1024 * 1024
+	// Part size for multipart upload (16MB - balances memory usage and performance)
+	multipartPartSize = 16 * 1024 * 1024
+	// Concurrency for multipart upload
+	multipartConcurrency = 5
+)
+
+// HTTP transport bounds for the AWS SDK client. These cap the per-process
+// idle-connection state — the leak we care about is HTTP/2 frame buffers and
+// keep-alive metadata accumulating across long retention/delete sweeps. We do
+// not touch dial / handshake / response timeouts: those are already correct at
+// SDK defaults, and shortening them regresses cold-start and high-RTT setups.
+const (
+	// Total idle-conn cap across all hosts. Matches Go's http.DefaultTransport
+	// default — the actual leak is bounded by MaxIdleConnsPerHost+IdleConnTimeout
+	// below; this is set explicitly so the bounds are self-documenting on the
+	// transport we ship rather than inherited from a future Go default change.
+	s3MaxIdleConns = 100
+	// Per-host idle-conn cap. Sized to comfortably accommodate two concurrent
+	// multipart uploads (each at multipartConcurrency=5) without churning the
+	// pool — at least 2*multipartConcurrency, with headroom.
+	s3MaxIdleConnsPerHost = 16
+	// How long an idle connection survives in the pool. Matches Go default.
+	s3IdleConnTimeout = 90 * time.Second
+)
+
+// S3Backend implements the Backend interface for S3 and MinIO storage
+type S3Backend struct {
+	client    *s3.Client
+	uploader  *manager.Uploader
+	bucket    string
+	prefix    string // path prefix within the bucket (sanitized, with trailing /)
+	region    string
+	endpoint  string
+	pathStyle bool
+	useSSL    bool   // stored for subprocess config passing
+	accessKey string // stored for subprocess credential passing
+	secretKey string // stored for subprocess credential passing
+	logger    zerolog.Logger
+}
+
+// S3Config holds S3 backend configuration
+type S3Config struct {
+	Bucket    string
+	Region    string
+	Endpoint  string // Custom endpoint for MinIO (e.g., "http://localhost:9000")
+	AccessKey string
+	SecretKey string
+	UseSSL    bool
+	PathStyle bool   // Use path-style addressing (required for MinIO)
+	Prefix    string // Path prefix within the bucket (e.g., "instances/abc123/")
+}
+
+// NewS3Backend creates a new S3/MinIO backend
+func NewS3Backend(cfg *S3Config, logger zerolog.Logger) (*S3Backend, error) {
+	if cfg.Bucket == "" {
+		return nil, fmt.Errorf("S3 bucket name is required")
+	}
+
+	log := logger.With().Str("component", "s3-storage").Logger()
+
+	// Build AWS config options
+	var opts []func(*config.LoadOptions) error
+
+	// Set region
+	region := cfg.Region
+	if region == "" {
+		region = "us-east-1"
+	}
+	opts = append(opts, config.WithRegion(region))
+
+	// Configure credentials
+	accessKey := cfg.AccessKey
+	secretKey := cfg.SecretKey
+
+	// Fall back to environment variables
+	if accessKey == "" {
+		accessKey = os.Getenv("AWS_ACCESS_KEY_ID")
+	}
+	if secretKey == "" {
+		secretKey = os.Getenv("AWS_SECRET_ACCESS_KEY")
+	}
+
+	if accessKey != "" && secretKey != "" {
+		opts = append(opts, config.WithCredentialsProvider(
+			credentials.NewStaticCredentialsProvider(accessKey, secretKey, ""),
+		))
+		log.Info().Msg("Using static credentials for S3")
+	} else {
+		log.Info().Msg("Using default credential chain for S3 (environment, IAM role, etc.)")
+	}
+
+	// Bounded HTTP transport: caps the idle-connection pool so per-connection
+	// HTTP/2 frame buffers and keep-alive metadata don't accumulate across
+	// long retention/delete sweeps. Honours AWS_CA_BUNDLE / proxy env vars
+	// because awshttp.NewBuildableClient builds on http.DefaultTransport.
+	httpClient := awshttp.NewBuildableClient().
+		WithTransportOptions(func(t *http.Transport) {
+			t.MaxIdleConns = s3MaxIdleConns
+			t.MaxIdleConnsPerHost = s3MaxIdleConnsPerHost
+			t.IdleConnTimeout = s3IdleConnTimeout
+		})
+	opts = append(opts, config.WithHTTPClient(httpClient))
+
+	// Load AWS config
+	awsCfg, err := config.LoadDefaultConfig(context.Background(), opts...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load AWS config: %w", err)
+	}
+
+	// Build S3 client options
+	var s3Opts []func(*s3.Options)
+
+	// Custom endpoint for MinIO
+	if cfg.Endpoint != "" {
+		endpoint := cfg.Endpoint
+		// Ensure endpoint has protocol
+		if !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") {
+			if cfg.UseSSL {
+				endpoint = "https://" + endpoint
+			} else {
+				endpoint = "http://" + endpoint
+			}
+		}
+
+		s3Opts = append(s3Opts, func(o *s3.Options) {
+			o.BaseEndpoint = aws.String(endpoint)
+		})
+		log.Info().Str("endpoint", endpoint).Msg("Using custom S3 endpoint")
+	}
+
+	// Path-style addressing (required for MinIO)
+	if cfg.PathStyle {
+		s3Opts = append(s3Opts, func(o *s3.Options) {
+			o.UsePathStyle = true
+		})
+		log.Info().Msg("Using path-style S3 addressing (MinIO compatible)")
+	}
+
+	// Create S3 client
+	client := s3.NewFromConfig(awsCfg, s3Opts...)
+
+	// Create uploader with multipart settings for large files
+	uploader := manager.NewUploader(client, func(u *manager.Uploader) {
+		u.PartSize = multipartPartSize
+		u.Concurrency = multipartConcurrency
+	})
+
+	// Sanitize prefix: strip leading /, reject .., ensure trailing / if non-empty
+	prefix := SanitizeS3Prefix(cfg.Prefix)
+
+	backend := &S3Backend{
+		client:    client,
+		uploader:  uploader,
+		bucket:    cfg.Bucket,
+		prefix:    prefix,
+		region:    region,
+		endpoint:  cfg.Endpoint,
+		pathStyle: cfg.PathStyle,
+		useSSL:    cfg.UseSSL,
+		accessKey: accessKey,
+		secretKey: secretKey,
+		logger:    log,
+	}
+
+	// Test connection by checking if bucket exists
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, err = client.HeadBucket(ctx, &s3.HeadBucketInput{
+		Bucket: aws.String(cfg.Bucket),
+	})
+	if err != nil {
+		log.Warn().Err(err).Str("bucket", cfg.Bucket).Msg("Could not verify bucket exists (may need to create it)")
+	} else {
+		log.Info().Str("bucket", cfg.Bucket).Msg("Successfully connected to S3 bucket")
+	}
+
+	return backend, nil
+}
+
+// Write writes data to S3
+func (b *S3Backend) Write(ctx context.Context, path string, data []byte) error {
+	return b.WriteReader(ctx, path, bytes.NewReader(data), int64(len(data)))
+}
+
+// WriteReader writes data from a reader to S3
+// For files larger than 100MB, uses multipart upload to avoid OOM
+func (b *S3Backend) WriteReader(ctx context.Context, path string, reader io.Reader, size int64) error {
+	start := time.Now()
+
+	// Determine content type
+	contentType := "application/octet-stream"
+	if strings.HasSuffix(path, ".parquet") {
+		contentType = "application/vnd.apache.parquet"
+	}
+
+	// Use multipart upload for large files or unknown size
+	// This streams data in chunks without loading everything into memory
+	if size <= 0 || size >= multipartThreshold {
+		return b.writeMultipart(ctx, path, reader, size, contentType, start)
+	}
+
+	// For small files with known size, use simple PutObject
+	_, err := b.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:        aws.String(b.bucket),
+		Key:           aws.String(b.prefixedKey(path)),
+		Body:          reader,
+		ContentLength: aws.Int64(size),
+		ContentType:   aws.String(contentType),
+	})
+	if err != nil {
+		recordStorageError(ctx, err)
+		b.logger.Error().
+			Err(err).
+			Str("path", path).
+			Int64("size", size).
+			Msg("Failed to write to S3")
+		return fmt.Errorf("failed to write to S3: %w", err)
+	}
+
+	// Record metrics
+	metrics.Get().IncStorageWrites()
+	metrics.Get().IncStorageWriteBytes(size)
+
+	b.logger.Debug().
+		Str("path", path).
+		Int64("size", size).
+		Str("bucket", b.bucket).
+		Dur("duration", time.Since(start)).
+		Msg("Wrote to S3")
+
+	return nil
+}
+
+// writeMultipart handles multipart upload for large files
+// This streams data in 16MB chunks without loading the entire file into memory
+func (b *S3Backend) writeMultipart(ctx context.Context, path string, reader io.Reader, size int64, contentType string, start time.Time) error {
+	_, err := b.uploader.Upload(ctx, &s3.PutObjectInput{
+		Bucket:      aws.String(b.bucket),
+		Key:         aws.String(b.prefixedKey(path)),
+		Body:        reader,
+		ContentType: aws.String(contentType),
+	})
+	if err != nil {
+		recordStorageError(ctx, err)
+		b.logger.Error().
+			Err(err).
+			Str("path", path).
+			Int64("size", size).
+			Msg("Failed multipart upload to S3")
+		return fmt.Errorf("failed multipart upload to S3: %w", err)
+	}
+
+	// Record metrics. Multipart is also the path for unknown-size streams
+	// (size <= 0), where the byte count is unavailable — count the write but
+	// skip the byte counter rather than subtracting from it. Note: size is
+	// the caller-declared length, not bytes observed on the wire — the
+	// uploader streams to EOF regardless of size, so a stale declared size
+	// drifts the byte counter (all current callers pass stat-derived sizes).
+	metrics.Get().IncStorageWrites()
+	if size > 0 {
+		metrics.Get().IncStorageWriteBytes(size)
+	}
+
+	b.logger.Info().
+		Str("path", path).
+		Int64("size", size).
+		Str("bucket", b.bucket).
+		Dur("duration", time.Since(start)).
+		Bool("multipart", true).
+		Msg("Wrote to S3 via multipart upload")
+
+	return nil
+}
+
+// Read reads data from S3
+func (b *S3Backend) Read(ctx context.Context, path string) ([]byte, error) {
+	result, err := b.client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(b.bucket),
+		Key:    aws.String(b.prefixedKey(path)),
+	})
+	if err != nil {
+		recordStorageError(ctx, err)
+		return nil, fmt.Errorf("failed to read from S3: %w", err)
+	}
+	defer result.Body.Close()
+
+	data, err := io.ReadAll(result.Body)
+	// io.ReadAll returns the data read so far alongside an error — count
+	// bytes transferred even on mid-stream failure (real network egress),
+	// consistent with ReadTo/ReadToAt.
+	if len(data) > 0 {
+		metrics.Get().IncStorageReadBytes(int64(len(data)))
+	}
+	if err != nil {
+		recordStorageError(ctx, err)
+		return nil, fmt.Errorf("failed to read S3 object body: %w", err)
+	}
+
+	// Record metrics
+	metrics.Get().IncStorageReads()
+
+	return data, nil
+}
+
+// ReadTo reads data from S3 and writes to a writer
+func (b *S3Backend) ReadTo(ctx context.Context, path string, writer io.Writer) error {
+	result, err := b.client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(b.bucket),
+		Key:    aws.String(b.prefixedKey(path)),
+	})
+	if err != nil {
+		recordStorageError(ctx, err)
+		return fmt.Errorf("failed to read from S3: %w", err)
+	}
+	defer result.Body.Close()
+
+	bytesRead, err := io.Copy(writer, result.Body)
+	// Count bytes delivered to the writer even when the copy fails mid-stream —
+	// partial transfers are real network egress.
+	if bytesRead > 0 {
+		metrics.Get().IncStorageReadBytes(bytesRead)
+	}
+	if err != nil {
+		recordStorageError(ctx, err)
+		return fmt.Errorf("failed to copy S3 object: %w", err)
+	}
+
+	// Record metrics
+	metrics.Get().IncStorageReads()
+
+	return nil
+}
+
+// ReadToAt reads data from S3 starting at the given byte offset and writes to
+// writer. Uses an HTTP Range header to skip already-transferred bytes.
+// offset=0 fetches the full object (no Range header sent).
+func (b *S3Backend) ReadToAt(ctx context.Context, path string, writer io.Writer, offset int64) error {
+	input := &s3.GetObjectInput{
+		Bucket: aws.String(b.bucket),
+		Key:    aws.String(b.prefixedKey(path)),
+	}
+	if offset > 0 {
+		input.Range = aws.String(fmt.Sprintf("bytes=%d-", offset))
+	}
+	result, err := b.client.GetObject(ctx, input)
+	if err != nil {
+		recordStorageError(ctx, err)
+		return fmt.Errorf("failed to read from S3: %w", err)
+	}
+	defer result.Body.Close()
+
+	bytesRead, err := io.Copy(writer, result.Body)
+	// Count bytes delivered to the writer even when the copy fails mid-stream —
+	// partial transfers are real network egress.
+	if bytesRead > 0 {
+		metrics.Get().IncStorageReadBytes(bytesRead)
+	}
+	if err != nil {
+		recordStorageError(ctx, err)
+		return fmt.Errorf("failed to copy S3 object: %w", err)
+	}
+
+	// Record metrics
+	metrics.Get().IncStorageReads()
+
+	return nil
+}
+
+// StatFile returns the byte size of the S3 object at path, or -1 if not found.
+func (b *S3Backend) StatFile(ctx context.Context, path string) (int64, error) {
+	result, err := b.client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(b.bucket),
+		Key:    aws.String(b.prefixedKey(path)),
+	})
+	if err != nil {
+		if isNotFoundError(err) {
+			return -1, nil
+		}
+		return -1, fmt.Errorf("HeadObject %s: %w", path, err)
+	}
+	if result.ContentLength == nil {
+		return 0, nil
+	}
+	return *result.ContentLength, nil
+}
+
+// List lists objects with the given prefix
+func (b *S3Backend) List(ctx context.Context, prefix string) ([]string, error) {
+	var objects []string
+	var continuationToken *string
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		result, err := b.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket:            aws.String(b.bucket),
+			Prefix:            aws.String(b.prefixedKey(prefix)),
+			ContinuationToken: continuationToken,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to list S3 objects: %w", err)
+		}
+
+		for _, obj := range result.Contents {
+			if obj.Key != nil {
+				// Strip prefix so callers see paths relative to the logical root
+				key := strings.TrimPrefix(*obj.Key, b.prefix)
+				objects = append(objects, key)
+			}
+		}
+
+		if result.IsTruncated == nil || !*result.IsTruncated {
+			break
+		}
+		continuationToken = result.NextContinuationToken
+	}
+
+	return objects, nil
+}
+
+// Delete deletes an object from S3
+func (b *S3Backend) Delete(ctx context.Context, path string) error {
+	_, err := b.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String(b.bucket),
+		Key:    aws.String(b.prefixedKey(path)),
+	})
+	if err != nil {
+		return fmt.Errorf("failed to delete from S3: %w", err)
+	}
+
+	b.logger.Debug().Str("path", path).Msg("Deleted from S3")
+	return nil
+}
+
+// DeleteBatch deletes multiple objects from S3 using the DeleteObjects API.
+// S3 supports up to 1000 keys per request. Individual object deletion errors
+// (e.g. permission denied, key not found) are inspected: the not-found case
+// is treated as success; any other error is collected and returned so callers
+// can fall back to per-file Delete or retry.
+func (b *S3Backend) DeleteBatch(ctx context.Context, paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+
+	// S3 allows up to 1000 objects per delete request
+	const batchSize = 1000
+	var nonFatalErrs []error
+
+	for i := 0; i < len(paths); i += batchSize {
+		end := i + batchSize
+		if end > len(paths) {
+			end = len(paths)
+		}
+
+		batch := paths[i:end]
+		objects := make([]types.ObjectIdentifier, len(batch))
+		for j, path := range batch {
+			objects[j] = types.ObjectIdentifier{
+				Key: aws.String(b.prefixedKey(path)),
+			}
+		}
+
+		output, err := b.client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: aws.String(b.bucket),
+			Delete: &types.Delete{
+				Objects: objects,
+				Quiet:   aws.Bool(true),
+			},
+		})
+		if err != nil {
+			return fmt.Errorf("failed to delete batch from S3: %w", err)
+		}
+
+		// Inspect per-object errors from the response. With Quiet=true only
+		// errors are returned. NotFound is normal (already deleted); other
+		// errors are collected and returned.
+		for _, e := range output.Errors {
+			if e.Code != nil && *e.Code == "NoSuchKey" {
+				continue // already deleted, not an error
+			}
+			key := "unknown"
+			if e.Key != nil {
+				key = *e.Key
+			}
+			code := ""
+			if e.Code != nil {
+				code = *e.Code
+			}
+			msg := ""
+			if e.Message != nil {
+				msg = *e.Message
+			}
+			b.logger.Warn().
+				Str("key", key).
+				Str("code", code).
+				Str("message", msg).
+				Msg("S3 batch: individual delete failed")
+			nonFatalErrs = append(nonFatalErrs, fmt.Errorf("%s: %s: %s", key, code, msg))
+		}
+	}
+
+	if len(nonFatalErrs) > 0 {
+		return fmt.Errorf("S3 batch delete: %d object(s) failed: %w", len(nonFatalErrs), errors.Join(nonFatalErrs...))
+	}
+
+	b.logger.Debug().Int("count", len(paths)).Msg("Batch deleted from S3")
+	return nil
+}
+
+// Exists checks if an object exists in S3
+func (b *S3Backend) Exists(ctx context.Context, path string) (bool, error) {
+	_, err := b.client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(b.bucket),
+		Key:    aws.String(b.prefixedKey(path)),
+	})
+	if err != nil {
+		// Check if it's a "not found" error
+		var nsk *types.NoSuchKey
+		if ok := isNotFoundError(err); ok {
+			return false, nil
+		}
+		// Treat other head object errors as "not found" for compatibility
+		if strings.Contains(err.Error(), "NotFound") || strings.Contains(err.Error(), "404") {
+			return false, nil
+		}
+		_ = nsk // silence unused variable warning
+		return false, fmt.Errorf("failed to check S3 object existence: %w", err)
+	}
+
+	return true, nil
+}
+
+// isNotFoundError checks if an error indicates the object doesn't exist
+func isNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	errStr := err.Error()
+	return strings.Contains(errStr, "NotFound") ||
+		strings.Contains(errStr, "NoSuchKey") ||
+		strings.Contains(errStr, "404")
+}
+
+// SanitizeS3Prefix cleans and validates an S3 path prefix.
+// Returns empty string if prefix is empty (no-op), otherwise ensures trailing /.
+// Only allows alphanumeric characters, hyphens, underscores, dots, and slashes.
+func SanitizeS3Prefix(prefix string) string {
+	prefix = strings.TrimSpace(prefix)
+	if prefix == "" {
+		return ""
+	}
+	// Strip leading slash
+	prefix = strings.TrimLeft(prefix, "/")
+	// Reject path traversal
+	if strings.Contains(prefix, "..") {
+		return ""
+	}
+	// Reject unsafe characters (defense-in-depth against SQL injection
+	// since prefixes are interpolated into DuckDB read_parquet() calls)
+	for _, c := range prefix {
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'):
+		case c == '/' || c == '-' || c == '_' || c == '.':
+		default:
+			return ""
+		}
+	}
+	// Ensure trailing slash
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	return prefix
+}
+
+// prefixedKey prepends the configured prefix to an S3 object key
+func (b *S3Backend) prefixedKey(path string) string {
+	return b.prefix + path
+}
+
+// Close closes the S3 backend (no-op for S3)
+func (b *S3Backend) Close() error {
+	b.logger.Info().Msg("S3 backend closed")
+	return nil
+}
+
+// GetBucket returns the bucket name
+func (b *S3Backend) GetBucket() string {
+	return b.bucket
+}
+
+// GetPrefix returns the path prefix (empty string if none configured)
+func (b *S3Backend) GetPrefix() string {
+	return b.prefix
+}
+
+// GetRegion returns the region
+func (b *S3Backend) GetRegion() string {
+	return b.region
+}
+
+// GetAccessKey returns the access key (for subprocess credential passing)
+func (b *S3Backend) GetAccessKey() string {
+	return b.accessKey
+}
+
+// GetSecretKey returns the secret key (for subprocess credential passing)
+func (b *S3Backend) GetSecretKey() string {
+	return b.secretKey
+}
+
+// GetS3Path returns the S3 URI for a path
+func (b *S3Backend) GetS3Path(path string) string {
+	return fmt.Sprintf("s3://%s/%s%s", b.bucket, b.prefix, path)
+}
+
+// GetQueryPath generates S3 path patterns for time-based query pruning
+// This enables DuckDB to efficiently scan only relevant partitions
+//
+// Examples:
+//   - GetQueryPath("mydb", "cpu", 2025, 11, 0, 0)   → "s3://bucket/mydb/cpu/2025/11/*/*/*.parquet" (all November)
+//   - GetQueryPath("mydb", "cpu", 2025, 11, 25, 0) → "s3://bucket/mydb/cpu/2025/11/25/*/*.parquet" (specific day)
+//   - GetQueryPath("mydb", "cpu", 2025, 11, 25, 16) → "s3://bucket/mydb/cpu/2025/11/25/16/*.parquet" (specific hour)
+func (b *S3Backend) GetQueryPath(database, measurement string, year, month, day, hour int) string {
+	if hour > 0 {
+		// Specific hour
+		return fmt.Sprintf("s3://%s/%s%s/%s/%04d/%02d/%02d/%02d/*.parquet",
+			b.bucket, b.prefix, database, measurement, year, month, day, hour)
+	} else if day > 0 {
+		// Specific day, all hours
+		return fmt.Sprintf("s3://%s/%s%s/%s/%04d/%02d/%02d/*/*.parquet",
+			b.bucket, b.prefix, database, measurement, year, month, day)
+	} else if month > 0 {
+		// Specific month, all days and hours
+		return fmt.Sprintf("s3://%s/%s%s/%s/%04d/%02d/*/*/*.parquet",
+			b.bucket, b.prefix, database, measurement, year, month)
+	} else {
+		// Entire year
+		return fmt.Sprintf("s3://%s/%s%s/%s/%04d/*/*/*/*.parquet",
+			b.bucket, b.prefix, database, measurement, year)
+	}
+}
+
+// GetQueryPathRange generates S3 path pattern for a time range
+// This is useful for queries like "WHERE time BETWEEN start AND end"
+func (b *S3Backend) GetQueryPathRange(database, measurement string, startTime, endTime time.Time) []string {
+	var paths []string
+
+	// Generate paths for each day in the range
+	current := startTime.Truncate(24 * time.Hour)
+	end := endTime.Truncate(24 * time.Hour).Add(24 * time.Hour)
+
+	for current.Before(end) {
+		path := fmt.Sprintf("s3://%s/%s%s/%s/%04d/%02d/%02d/*/*.parquet",
+			b.bucket, b.prefix, database, measurement,
+			current.Year(), int(current.Month()), current.Day())
+		paths = append(paths, path)
+		current = current.Add(24 * time.Hour)
+	}
+
+	return paths
+}
+
+// Type returns the storage type identifier
+func (b *S3Backend) Type() string {
+	return "s3"
+}
+
+// ConfigJSON returns the configuration as JSON for subprocess recreation
+func (b *S3Backend) ConfigJSON() string {
+	config := map[string]interface{}{
+		"bucket":     b.bucket,
+		"prefix":     b.prefix,
+		"region":     b.region,
+		"endpoint":   b.endpoint,
+		"path_style": b.pathStyle,
+		"use_ssl":    b.useSSL,
+	}
+	data, _ := json.Marshal(config)
+	return string(data)
+}
+
+// ListDirectories lists immediate subdirectories at a prefix.
+// Implements the DirectoryLister interface.
+// Uses S3's delimiter feature to efficiently list only "directories" (common prefixes).
+func (b *S3Backend) ListDirectories(ctx context.Context, prefix string) ([]string, error) {
+	// Ensure prefix ends with / for proper directory listing (unless empty)
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		prefix = prefix + "/"
+	}
+
+	fullPrefix := b.prefixedKey(prefix)
+
+	var dirs []string
+	var continuationToken *string
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		result, err := b.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket:            aws.String(b.bucket),
+			Prefix:            aws.String(fullPrefix),
+			Delimiter:         aws.String("/"),
+			ContinuationToken: continuationToken,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to list S3 directories: %w", err)
+		}
+
+		// CommonPrefixes contains the "directories"
+		for _, cp := range result.CommonPrefixes {
+			if cp.Prefix != nil {
+				// Extract directory name from the prefix
+				// e.g., "instances/abc/mydb/cpu/" -> "cpu"
+				dir := strings.TrimPrefix(*cp.Prefix, fullPrefix)
+				dir = strings.TrimSuffix(dir, "/")
+				if dir != "" && !strings.HasPrefix(dir, ".") {
+					dirs = append(dirs, dir)
+				}
+			}
+		}
+
+		if result.IsTruncated == nil || !*result.IsTruncated {
+			break
+		}
+		continuationToken = result.NextContinuationToken
+	}
+
+	return dirs, nil
+}
+
+// ListObjects lists objects with their metadata at a prefix.
+// Implements the ObjectLister interface.
+func (b *S3Backend) ListObjects(ctx context.Context, prefix string) ([]ObjectInfo, error) {
+	var objects []ObjectInfo
+	var continuationToken *string
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		result, err := b.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket:            aws.String(b.bucket),
+			Prefix:            aws.String(b.prefixedKey(prefix)),
+			ContinuationToken: continuationToken,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to list S3 objects: %w", err)
+		}
+
+		for _, obj := range result.Contents {
+			if obj.Key != nil {
+				info := ObjectInfo{
+					Path: strings.TrimPrefix(*obj.Key, b.prefix),
+				}
+				if obj.Size != nil {
+					info.Size = *obj.Size
+				}
+				if obj.LastModified != nil {
+					info.LastModified = *obj.LastModified
+				}
+				objects = append(objects, info)
+			}
+		}
+
+		if result.IsTruncated == nil || !*result.IsTruncated {
+			break
+		}
+		continuationToken = result.NextContinuationToken
+	}
+
+	return objects, nil
+}

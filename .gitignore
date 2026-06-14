@@ -1,0 +1,88 @@
+# Binaries
+arc
+arc-*
+!helm/arc-*/
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Test binary, built with `go test -c`
+*.test
+
+# Output of the go coverage tool
+*.out
+coverage.out
+coverage.html
+
+# Profiling
+profiles/
+*.pprof
+*.prof
+*.trace
+
+# Build output
+/dist/
+/bin/
+/out/
+
+# Dependency directories
+vendor/
+
+# Go workspace file
+go.work
+go.work.sum
+
+# IDE and editors
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Claude Code
+.claude/
+
+# OS
+.DS_Store
+Thumbs.db
+ehthumbs.db
+
+# Data directories
+data/
+*.db
+*.duckdb
+*.parquet
+*.wal
+
+# Logs
+*.log
+logs/
+
+# Environment and secrets
+.env
+.env.*
+*.pem
+*.key
+credentials.json
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+*.bak
+
+# Package artifacts (generated during CI)
+*.deb
+*.rpm
+*.tgz
+*.tar.gz
+*.sha256
+
+docs/progress/2025-11-28-6month-product-roadmap.md
+docs/progress/2024-12-04-arc-cloud-design.md
+docs/progress/2024-12-04-edge-replication-design.md
+docs/progress/2024-12-05-configurable-payload-size.md
+docs/progress/
+RELEASE_NOTES_2026.01.1.md
+arc.toml
